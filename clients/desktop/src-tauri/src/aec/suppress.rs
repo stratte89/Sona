@@ -35,7 +35,7 @@ pub const LATENCY: usize = FFT_N;
 /// a larger search range is also more room for a spurious peak. Left where it is until
 /// something measured argues otherwise.
 const MAX_LAG_HOPS: usize = 384;
-pub(super) const MAX_LAG_SAMPLES: usize = MAX_LAG_HOPS * HOP;
+pub const MAX_LAG_SAMPLES: usize = MAX_LAG_HOPS * HOP;
 /// Re-estimate the delay this often (~0.25 s) so drift is corrected long before it
 /// exceeds one hop.
 const EST_INTERVAL_HOPS: usize = 188;
@@ -305,6 +305,18 @@ impl EchoSuppressor {
             corr: self.last_corr,
             dominance: self.last_dominance,
         }
+    }
+
+    /// Has the estimator found the echo?
+    pub fn locked(&self) -> bool {
+        self.lag.is_some()
+    }
+
+    /// The delay it is aligned to right now, for a harness that watches it frame by
+    /// frame — [`EchoSuppressor::report`] would reset the windows production reads.
+    #[cfg(test)]
+    pub(crate) fn lag_now(&self) -> Option<f64> {
+        self.lag
     }
 
     /// Drop the delay lock (the reference timeline moved, so nothing learned about it

@@ -200,7 +200,21 @@ impl CallCapsule {
 
     /// Mint and sign a capsule for one device. `sign` must sign with the private half of
     /// `caller_identity` device's roster signing key.
+    ///
+    /// The plan's deadlines are this device's **local** time, like every deadline a shell
+    /// handles; the capsule that comes out carries them in the **relay's** time, because a
+    /// minted capsule is a wire object and the wire speaks relay time (see
+    /// [`crate::relayclock`]). Every mint goes through here, so the two delivery layers
+    /// of one call cannot end up on different clocks.
     pub fn new(plan: CapsulePlan, sign: impl FnOnce(&[u8]) -> String) -> Self {
+        let offset = crate::relayclock::offset_secs();
+        let on_the_wire = |local: u64| crate::relayclock::shift(local, offset);
+        let plan = CapsulePlan {
+            created_at: on_the_wire(plan.created_at),
+            ring_expires_at: on_the_wire(plan.ring_expires_at),
+            expires_at: on_the_wire(plan.expires_at),
+            ..plan
+        };
         let mut capsule = CallCapsule {
             v: CAPSULE_VERSION,
             kind: plan.kind,
@@ -308,6 +322,9 @@ impl CallCapsule {
     /// roster key, or the call-control key the device's verified
     /// [`kt_log::CallKeyBinding`] publishes. Both are rooted in the same KT-verified
     /// roster; only their reach differs, and [`Self::well_formed`] is what bounds it.
+    ///
+    /// `now` is on the same clock as the capsule's deadlines: the relay's for a capsule
+    /// straight off the wire, which is how the drain calls it.
     pub fn verify(&self, my_device_id: &str, expected_signing_key: &str, now: u64) -> bool {
         self.well_formed()
             && self.to_device_id == my_device_id
@@ -318,6 +335,21 @@ impl CallCapsule {
                 &self.signing_payload(),
                 &self.signature,
             )
+    }
+
+    /// Bring a **verified** capsule's deadlines back from relay time to this device's
+    /// local time, which is what everything that acts on a capsule compares them against.
+    ///
+    /// Strictly after [`verify`](Self::verify): the signature covers the deadlines as
+    /// they were sent, so a capsule that has been through here no longer verifies — and
+    /// never needs to again, since nothing re-checks or re-sends a drained capsule.
+    pub fn into_local_time(mut self) -> Self {
+        let offset = crate::relayclock::offset_secs();
+        let local = |relay: u64| crate::relayclock::shift(relay, -offset);
+        self.created_at = local(self.created_at);
+        self.ring_expires_at = local(self.ring_expires_at);
+        self.expires_at = local(self.expires_at);
+        self
     }
 }
 
@@ -453,6 +485,79 @@ mod tests {
         assert!(decoded.verify(&"a".repeat(32), &signing_key, NOW));
         // …and not for a sibling device, however valid the signature.
         assert!(!decoded.verify(&"c".repeat(32), &signing_key, NOW));
+    }
+
+    /// A capsule is minted from local deadlines and carries relay ones; the receiver
+    /// judges it on the relay's clock and then reads it on its own. Played here between
+    /// a caller whose clock is half a minute slow and a callee whose clock is twelve
+    /// seconds fast — neither of which may matter (see `relayclock`).
+    #[test]
+    fn a_capsule_crosses_the_wire_in_relay_time_whatever_the_two_clocks_say() {
+        use crate::relayclock::{to_relay, with_offset};
+        let account = caller();
+        let signing_key = account.ratchet_ref().signing_key();
+
+        // The instant the call is placed, as each of the three clocks reads it.
+        let caller_now = NOW; // 30 s behind the relay
+        let relay_now = NOW + 30;
+        let callee_now = NOW + 42; // 12 s ahead of the relay
+
+        // The caller plans in its own time…
+        let capsule = with_offset(30, || CallCapsule::new(plan(), sign_with(&account)));
+        // …and what leaves it is in the relay's.
+        assert_eq!(capsule.created_at, relay_now);
+        assert_eq!(
+            capsule.ring_expires_at - capsule.created_at,
+            CALL_RING_TIMEOUT_SECS,
+            "every deadline moved together — the windows are unchanged"
+        );
+        assert_eq!(
+            capsule.expires_at - capsule.created_at,
+            CALL_SIGNAL_TTL_SECS
+        );
+        assert_eq!(plan().created_at, caller_now);
+
+        let decoded = CallCapsule::decode(&capsule.encode()).unwrap();
+        // What used to happen: both ends compared their raw wall clocks. This capsule
+        // was stamped `NOW` and the callee reads `NOW + 42`, so it looked 42 s old with
+        // three seconds of ring left — and with the *callee* the slow one it would be
+        // from the future and refused outright. Stated against the unconverted capsule:
+        let unconverted = with_offset(0, || CallCapsule::new(plan(), sign_with(&account)));
+        assert_eq!(
+            unconverted.ring_expires_at - callee_now,
+            CALL_RING_TIMEOUT_SECS - 42,
+            "raw clocks: a 45 s ring with 3 s left before it has rung at all"
+        );
+        assert!(
+            !unconverted.verify(&"a".repeat(32), &signing_key, caller_now - 42),
+            "raw clocks, the other way round: a callee 42 s slow refuses it as from the future"
+        );
+
+        // The callee: 12 s ahead of the relay.
+        with_offset(-12, || {
+            // Judged on the clock its deadlines are in, the capsule is simply fresh.
+            assert_eq!(to_relay(callee_now), relay_now);
+            assert!(decoded.verify(&"a".repeat(32), &signing_key, to_relay(callee_now)));
+            // And once verified it reads in the callee's own time: created just now,
+            // with the whole ring window ahead of it.
+            let local = decoded.clone().into_local_time();
+            assert_eq!(local.created_at, callee_now);
+            assert_eq!(local.ring_expires_at, callee_now + CALL_RING_TIMEOUT_SECS);
+            assert_eq!(local.expires_at, callee_now + CALL_SIGNAL_TTL_SECS);
+        });
+    }
+
+    /// The property that keeps every correctly-set device unchanged: with no offset a
+    /// capsule is minted, judged and read exactly as it always was.
+    #[test]
+    fn a_device_in_step_with_the_relay_mints_and_reads_capsules_unchanged() {
+        crate::relayclock::with_offset(0, || {
+            let (capsule, signing_key) = minted();
+            assert_eq!(capsule.created_at, NOW);
+            assert_eq!(capsule.expires_at, NOW + CALL_SIGNAL_TTL_SECS);
+            assert!(capsule.verify(&"a".repeat(32), &signing_key, NOW));
+            assert_eq!(capsule.clone().into_local_time(), capsule);
+        });
     }
 
     #[test]

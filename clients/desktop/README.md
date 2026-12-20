@@ -181,6 +181,16 @@ disabled, accessibility warning — see `../../docs/ANDROID_HARDENING.md`). On A
 the vault device key is wrapped by a non-exportable **Android Keystore** key
 (`client-core::devicekey::AndroidKeystore`); desktop uses the OS keyring.
 
+## Trying a change in the real app
+
+`scripts/local-e2e/` runs the actual desktop binary — one instance or several, each its
+own account — against a relay on localhost, on a nested display with synthesized input
+and a private silent audio stack, and can start an instance with its clock wrong. It
+touches nothing of the real desktop session. Use it before reasoning about what the
+webview *ought* to do: both the drag-and-drop fix and the call clock-skew fix were
+settled there, after a first attempt written from expectation had shipped broken. Its
+README has the recipe and the reasons.
+
 ## TODO before this is a real app
 
 * ~~Fix per-message Argon2id re-seal latency~~ — done (`Account::reseal` with the seal

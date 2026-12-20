@@ -25,21 +25,6 @@ pub(crate) fn log_group_call_event(s: &mut Session, group_id: &str, label: &str)
     eng().emit("sync", ());
 }
 
-/// Outcome label for a call WE were part of when it ended: connected calls show their
-/// duration; a caller-side call that never connected is "Unanswered" (no pickup or
-/// declined — outwardly the same); a callee-side one that never connected (accepted
-/// but the media leg never came up) is just "Call".
-pub(crate) fn call_end_label(kind: &str, caller: bool, connected_at: u64) -> String {
-    if connected_at > 0 {
-        let secs = now_secs().saturating_sub(connected_at);
-        format!("📞 {kind} · {}:{:02}", secs / 60, secs % 60)
-    } else if caller {
-        format!("📞 Unanswered {}", kind.to_lowercase())
-    } else {
-        format!("📞 {kind}")
-    }
-}
-
 /// How long call setup waits for the room join, and for the platform's audio devices,
 /// before giving up on the call.
 ///
@@ -61,6 +46,8 @@ const CALL_SETUP_GIVEUP: std::time::Duration = std::time::Duration::from_secs(15
 /// when we're the callee; unknown — `false` — for the caller until the answer lands,
 /// at which point [`handle_call_signal`] flips the flag live).
 ///
+/// `setup`: how the call came to be — see [`Setup`].
+///
 /// Called with the session mutex **released**: the room join is a network wait, and the
 /// [`CallCtl`] is installed under a fresh lock once the media leg exists — refusing to
 /// install if a terminal control landed for this call in the meantime.
@@ -79,6 +66,7 @@ pub(crate) async fn spawn_call(
     caller: bool,
     peer_media2_now: bool,
     ring_fanout: usize,
+    setup: Setup,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -87,10 +75,30 @@ pub(crate) async fn spawn_call(
     // failing forever silently. The user retries after granting.
     #[cfg(target_os = "android")]
     android_media::ensure_mic_permission();
-    let voice_gain = inner.lock().await.history.voice_gain(&peer_username);
+    let (voice_gain, clock) = {
+        let s = inner.lock().await;
+        // A room this device has already run a session in is never joined again (a call key
+        // is used once): see `claim_room`, which takes it as the session starts.
+        if s.used_rooms.contains(&call_id) {
+            crate::diag!("[call] media setup: this room was used once already — not joining it");
+            return Err("this call room was already used".into());
+        }
+        (
+            s.history.voice_gain(&peer_username),
+            clock_for(&s, &setup, &call_id),
+        )
+    };
     // Audio device init and the network join are independent — overlap them so call
     // setup takes max(mic init, join) instead of the sum.
+    #[cfg(not(test))]
     let audio_task = eng().spawn_blocking(audio::start);
+    // Never this machine's real devices from a unit test: one that reaches call setup would
+    // open its default microphone and play out through its sound server.
+    #[cfg(test)]
+    let audio_task =
+        eng().spawn_blocking(|| -> Result<(audio::ShellAudio, audio::AuxSink), String> {
+            Err("no audio devices in unit tests".into())
+        });
     // Both of these were unbounded, and both sit **upstream of every give-up the media
     // session has** — `PEER_JOIN_GIVEUP` and `VOICE_SILENCE_GIVEUP` live inside a loop that
     // `run_media_call` only reaches after this function returns. So a hang here is invisible
@@ -101,7 +109,8 @@ pub(crate) async fn spawn_call(
     // Bounded and reported separately, because they fail for unrelated reasons: the join is
     // the relay and the network, the audio start is the platform's capture device.
     crate::diag!("[call] media setup: joining call room (caller={caller})");
-    let media = match tokio::time::timeout(CALL_SETUP_GIVEUP, client.join_call(&call_id)).await {
+    let mut media = match tokio::time::timeout(CALL_SETUP_GIVEUP, client.join_call(&call_id)).await
+    {
         Ok(joined) => joined.map_err(|e| {
             crate::diag!("[call] media setup: call room join FAILED: {e}");
             e.to_string()
@@ -136,18 +145,55 @@ pub(crate) async fn spawn_call(
     };
     crate::diag!("[call] media setup: audio devices up");
     let transport = media.transport();
+    // Which pipe this leg got, in the log rather than only in the UI. The two transports
+    // have genuinely different failure modes — QUIC voice rides unreliable datagrams (loss
+    // and reordering are normal), WebSocket rides TCP (head-of-line stalls instead) — so a
+    // report of choppy audio cannot be read at all without knowing which one was in use.
+    crate::diag!("[call] media transport: {transport}");
 
     let media_ui = &eng().media_ui;
-    let toggles = client_core::media::MediaToggles::default();
-    // This peer's remembered volume, applied from the first decoded frame rather than
-    // when the UI gets round to asking. Mute and the shared-audio level are per-call and
-    // reset here; the saved levels are not touched.
-    crate::call::volume::reset_for_new_call();
-    toggles
-        .voice_gain
-        .store(voice_gain, std::sync::atomic::Ordering::Relaxed);
+    if let Some(wait) = setup.join_giveup() {
+        media.set_join_giveup(wait);
+    }
+    // A resumed call is the same call, and what the user switched — mute above all — is
+    // still what they want. Its toggles are this session's from before the session
+    // exists, so not one captured frame is read against anything else: a muted user who
+    // drops off the network comes back muted, and one who presses mute while it comes up
+    // is muted from that moment. (Every session used to start with new ones, all off,
+    // while the page went on showing the old.) A new call makes its own switches here.
+    let (toggles, fresh) = match &setup {
+        Setup::Resume(toggles, _) => (toggles.clone(), None),
+        Setup::Start { .. } | Setup::Answer { .. } => {
+            let fresh = crate::call::switches::CallMedia::new();
+            (fresh.toggles.clone(), Some(fresh))
+        }
+    };
+    if fresh.is_some() {
+        // This peer's remembered volume, applied from the first decoded frame rather than
+        // when the UI gets round to asking. Mute and the shared-audio level are per-call
+        // and reset here; the saved levels are not touched. A resumed call keeps them all,
+        // the gain the engine was applying included.
+        crate::call::volume::reset_for_new_call();
+        // The previews start as they always have — today's size, unmetered — until this
+        // call's page shows it reports their tiles and acknowledges them. A resumed call's
+        // page already has.
+        media_shell::frames::new_call();
+        // Which audio a share carries is chosen per call, and the choice drives this
+        // call's audio-track switch directly: the track is on exactly while there is
+        // something selected to send on it. A resumed call's choice, and the switch it
+        // drives, are the ones already bound.
+        #[cfg(not(target_os = "android"))]
+        media_shell::appaudio::bind(toggles.screen_audio_on.clone());
+        toggles
+            .voice_gain
+            .store(voice_gain, std::sync::atomic::Ordering::Relaxed);
+    }
+    // The session is about to derive the room's keys: the room is spent from here on.
+    if !crate::call::reconnect::claim_room(&mut *inner.lock().await, &call_id) {
+        return Err("this call room was already used".into());
+    }
     let connected = Arc::new(AtomicBool::new(false));
-    let connected_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let voice = Arc::new(AtomicBool::new(false));
     let peer_media2 = Arc::new(AtomicBool::new(peer_media2_now));
     let video_ready = Arc::new(AtomicBool::new(false));
     let peer_camera = Arc::new(AtomicBool::new(false));
@@ -172,8 +218,8 @@ pub(crate) async fn spawn_call(
             },
             // Hardware H.264 where this machine has proved it works; software
             // otherwise, and software again the moment a hardware encoder misbehaves.
-            // Android has no entry here: its frames are encoded by MediaCodec inside the
-            // Kotlin bridge before they ever reach the engine.
+            // Android has no hardware factory: the Kotlin bridge hands over raw I420/RGBA
+            // frames, and the engine's built-in software encoder encodes them.
             #[cfg(not(target_os = "android"))]
             encoders: Some(hwenc::factory()),
             #[cfg(target_os = "android")]
@@ -214,7 +260,8 @@ pub(crate) async fn spawn_call(
         let inner = inner.clone();
         let client = client.clone();
         let connected = connected.clone();
-        let connected_at = connected_at.clone();
+        let voice = voice.clone();
+        let clock = clock.clone();
         let video_ready = video_ready.clone();
         let peer_camera = peer_camera.clone();
         let peer_screen = peer_screen.clone();
@@ -224,6 +271,7 @@ pub(crate) async fn spawn_call(
         let ring_for_events = ring_handle.clone();
         let stop_for_events = stop_tx.clone();
         eng().spawn(async move {
+            let mut ended = false;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     MediaEvent::Connected => {
@@ -278,14 +326,11 @@ pub(crate) async fn spawn_call(
                                         );
                                     }
                                 }
-                                log_call_event(
+                                log_call_end(
                                     &mut session,
                                     &call.peer_key,
-                                    &call_end_label(
-                                        "Call",
-                                        call.caller,
-                                        call.connected_at.load(Relaxed),
-                                    ),
+                                    call.caller,
+                                    &call.clock,
                                 );
                             }
                             drop(session);
@@ -311,9 +356,12 @@ pub(crate) async fn spawn_call(
                         // opened at either end ran a timer over total silence, and took the
                         // system call out of CONNECTING while it did.
                         eng().system_call_active(&ring_for_events);
-                        // Keep the FIRST connect time — a resumed session (reconnect)
-                        // carries the original over; the chip must span the whole call.
-                        let _ = connected_at.compare_exchange(0, now_secs(), Relaxed, Relaxed);
+                        voice.store(true, Relaxed);
+                        // A resumed call is back: the delivery socket can rest again.
+                        crate::delivery_link::call_resumed();
+                        // The call is up (again): a resumed session runs on the dropped
+                        // call's clock, so the chip spans the whole call.
+                        clock.heard();
                         eng().emit("call", serde_json::json!({ "kind": "connected" }));
                     }
                     MediaEvent::VideoReady(ready) => {
@@ -342,52 +390,74 @@ pub(crate) async fn spawn_call(
                         );
                     }
                     MediaEvent::PeerLeft | MediaEvent::Ended => {
+                        // Whatever comes of it, the call's media stopped here: if it is not
+                        // resumed, its connected time ends now, not when its end is decided.
+                        clock.lost();
+                        ended = true;
                         let mut s = inner.lock().await;
                         if let Some(call) = s.call.take_if(|c| c.call_id == call_id) {
                             // A CONNECTED call losing its media leg is a network drop
                             // until the peer's terminal says otherwise (a deliberate
                             // hangup closes the room first; the terminal control lands
                             // within the grace) — hold the state for a silent resume.
-                            if connected.load(Relaxed) && s.account.is_some() {
-                                s.reconnect = Some(PendingReconnect {
-                                    call_instance_id: call.call_instance_id.clone(),
-                                    offer_id: call.offer_id.clone(),
-                                    ring_handle: call.ring_handle.clone(),
-                                    old_call_id: call.call_id.clone(),
-                                    peer_username: call.peer_username.clone(),
-                                    peer_key: call.peer_key.clone(),
-                                    peer_device_key: call.peer_device_key.clone(),
-                                    peer_reply_to_mailbox: call.peer_reply_to_mailbox.clone(),
-                                    caller: call.caller,
-                                    peer_media2: call.peer_media2.load(Relaxed),
-                                    connected_at: call.connected_at.load(Relaxed),
-                                });
-                                eng().emit(
-                                    "call",
-                                    serde_json::json!({
-                                        "kind": "reconnecting",
-                                        "username": call.peer_username,
-                                    }),
-                                );
+                            if let Some(of) = call.unjoined_resume().cloned() {
+                                // A resume whose voice never flowed: inside its window one
+                                // attempt, not the end — back to waiting, where the owner
+                                // offers a fresh room; past it (or locked), the call is over,
+                                // and the peer is told.
+                                if tokio::time::Instant::now() < of.deadline && s.account.is_some()
+                                {
+                                    crate::diag!("[call] resumed session ended before the peer was heard: waiting for the resume again");
+                                    s.reconnect = Some(PendingReconnect::again(&call, &of));
+                                } else {
+                                    let rc = end_unjoined_resume(&mut s, call);
+                                    tell_peer_resume_failed(&client, &mut s, &rc);
+                                }
+                            } else if connected.load(Relaxed) && s.account.is_some() {
+                                // The user's switches go with it, and with them the
+                                // call's capture: it is not over.
+                                let rc = PendingReconnect::of(&call);
+                                let deadline = rc.deadline;
+                                s.reconnect = Some(rc);
                                 drop(s);
+                                // The peer's streams went with the media leg, and a session
+                                // that ends says nothing about them. Their tiles come down
+                                // now — the resumed session starts with none, which is what
+                                // `call_status` reports — and come back with the peer's
+                                // tracks, instead of freezing on a last frame until the
+                                // page's stale-tile reaper notices.
+                                for (on, track, name) in [
+                                    (&call.peer_camera, Track::Camera, "camera"),
+                                    (&call.peer_screen, Track::Screen, "screen"),
+                                ] {
+                                    if on.swap(false, Relaxed) {
+                                        media_shell::peer_track_off(&eng().media_ui, track);
+                                        eng().emit(
+                                            "call",
+                                            serde_json::json!({
+                                                "kind": "peer_track", "track": name, "on": false,
+                                            }),
+                                        );
+                                    }
+                                }
                                 start_call_reconnect(
                                     inner.clone(),
                                     client.clone(),
                                     call.call_id.clone(),
+                                    deadline,
                                 );
                             } else {
                                 // The media leg is gone for good (never connected, or the
                                 // vault closed under it): the system call goes with it.
+                                // Never connected, the peer is still ringing or waiting for
+                                // the room: it is told the call is over.
+                                if !connected.load(Relaxed) {
+                                    crate::call::ring_out::tell_peer_never_joined(
+                                        &client, &mut s, &call,
+                                    );
+                                }
                                 eng().end_system_call(&call.ring_handle, telecom::cause::REMOTE);
-                                log_call_event(
-                                    &mut s,
-                                    &call.peer_key.clone(),
-                                    &call_end_label(
-                                        "Call",
-                                        call.caller,
-                                        call.connected_at.load(Relaxed),
-                                    ),
-                                );
+                                log_call_end(&mut s, &call.peer_key, call.caller, &call.clock);
                                 eng().emit("call", serde_json::json!({ "kind": "ended" }));
                             }
                         }
@@ -395,40 +465,28 @@ pub(crate) async fn spawn_call(
                     }
                 }
             }
+            // The session went away without saying it ended (its task died): its media
+            // stopped all the same, and a call left up after it is not connected time.
+            if !ended {
+                crate::diag!("[call] media session gone without an end");
+                clock.lost();
+            }
         });
     }
 
-    // Outgoing ring timeout: nobody picked up → tear down and tell the peer.
-    if caller {
-        let inner = inner.clone();
-        let client = client.clone();
-        let connected = connected.clone();
-        let call_id_t = call_id.clone();
-        let peer_username_t = peer_username.clone();
-        let peer_key_t = peer_key.clone();
-        eng().spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(RING_TIMEOUT_SECS)).await;
-            if connected.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            let mut s = inner.lock().await;
-            if let Some(call) = s.call.take_if(|c| c.call_id == call_id_t) {
-                let _ = call.stop.send(true);
-                // Nobody picked up: the platform's log should say so.
-                eng().end_system_call(&call.ring_handle, telecom::cause::MISSED);
-                send_call_terminal_everywhere(
-                    &client,
-                    &mut s,
-                    &peer_username_t,
-                    &peer_key_t,
-                    &call.call_instance_id,
-                    &call.offer_id,
-                    client_core::callstate::CallTerminalReason::Expired,
-                );
-                log_call_event(&mut s, &peer_key_t, &call_end_label("Call", true, 0));
-                eng().emit("call", serde_json::json!({ "kind": "no_answer" }));
-            }
-        });
+    // Outgoing ring timeout: nobody picked up → tear down and tell the peer, when the callee's
+    // ring is over (`call::ring_out`). Not for a resumed call's room, which the owner joins as
+    // the "caller": nothing rings there, the drop's resume window bounds it, and a peer whose
+    // network is still down may take most of that window to come — at 45 s this used to end a
+    // call that had been up for minutes as "No answer", with a terminal naming an offer the
+    // offline peer had never seen.
+    if let Some(ring_expires_at) = setup.ring_out(caller) {
+        crate::call::ring_out::spawn_ring_out_timer(
+            inner.clone(),
+            client.clone(),
+            call_id.clone(),
+            ring_expires_at,
+        );
     }
 
     let mut s = inner.lock().await;
@@ -438,6 +496,74 @@ pub(crate) async fn spawn_call(
         let _ = stop_tx.send(true);
         return Err(error);
     }
+    // Never over a call that is there: one call at a time is the invariant everything else
+    // (the capture guard included) leans on. A new call has the slot to itself by now, so
+    // finding one means something let it go too early; the session just built stands down.
+    // (An answer's own won claim is in `answering`, and is taken below.)
+    let others_answering = matches!(setup, Setup::Start { .. }) && s.answering.is_some();
+    if s.call.is_some()
+        || others_answering
+        || (fresh.is_some() && (s.reconnect.is_some() || s.resuming.is_some()))
+    {
+        crate::diag!("[call] media session NOT installed: another call holds the slot");
+        let _ = stop_tx.send(true);
+        return Err("another call is in progress".into());
+    }
+    // A resumed session takes the call's switches from where they waited for it — and is
+    // installed only if they are still there: a hang-up, the peer's terminal, the window
+    // running out or the vault locking while it joined took them, and with them the call.
+    // An answered call likewise, from the won claim that waited for it.
+    // (Whether the peer holds a dropped call as long as we do, and what a resume resumes.)
+    let (switches, peer_device_key, peer_resumes, resume_of, rooms) = match (setup, fresh) {
+        // The callee's caps arrive with its claim (`call/claim.rs`).
+        (Setup::Start { .. }, Some(fresh)) => {
+            (fresh, peer_key.clone(), false, None, vec![call_id.clone()])
+        }
+        (Setup::Answer { peer_resumes }, Some(fresh)) => {
+            if s.answering
+                .take_if(|a| a.offer.call_instance_id == call_instance_id)
+                .is_none()
+            {
+                let _ = stop_tx.send(true);
+                return Err("the call ended while it was being answered".into());
+            }
+            (
+                fresh,
+                peer_key.clone(),
+                peer_resumes,
+                None,
+                vec![call_id.clone()],
+            )
+        }
+        (_, _) => match crate::call::reconnect::finish_resume(&mut s, &call_id) {
+            // The device that was in the call (and that a later resume is checked against).
+            Some(r) => {
+                let of = r.rc.resume_of();
+                let peer_resumes = r.rc.peer_resumes;
+                // (Bounded: a call that flaps for hours keeps its last rooms only.)
+                let mut rooms = r.rc.rooms.clone();
+                rooms.push(call_id.clone());
+                let rooms = rooms.split_off(rooms.len().saturating_sub(32));
+                let switches = r.rc.media.with_toggles(toggles);
+                // The session has run on the clock it took from this resume (`clock_for`):
+                // a room is joined once, so it cannot be another's. Said if it ever is.
+                if !r.rc.clock.same(&clock) {
+                    crate::diag!("[call] resumed session: not on the dropped call's clock");
+                }
+                (
+                    switches,
+                    r.rc.peer_device_key,
+                    peer_resumes,
+                    Some(of),
+                    rooms,
+                )
+            }
+            None => {
+                let _ = stop_tx.send(true);
+                return Err("the call ended while it was being resumed".into());
+            }
+        },
+    };
     s.call = Some(CallCtl {
         answer_arbiter: caller.then(|| {
             client_core::callstate::AnswerArbiter::new(call_instance_id.clone(), offer_id.clone())
@@ -447,13 +573,13 @@ pub(crate) async fn spawn_call(
         ring_handle,
         call_id,
         peer_username,
-        peer_device_key: peer_key.clone(),
+        peer_device_key,
         peer_key,
         peer_reply_to_mailbox,
         caller,
-        toggles,
+        media: switches,
         connected,
-        connected_at,
+        clock,
         peer_media2,
         video_ready,
         peer_camera,
@@ -462,8 +588,75 @@ pub(crate) async fn spawn_call(
         ring_fanout,
         busy_devices: std::collections::HashSet::new(),
         stop: stop_tx,
+        peer_resumes,
+        resume_of,
+        voice,
+        rooms,
     });
     Ok(())
+}
+
+/// The clock (`call::clock`) of the session being set up in room `call_id`: a new call's
+/// own; a resumed session goes on with the dropped call's, from where it waits for this room
+/// — and never anything else's. (A resume nothing waits for any more is not installed: the
+/// clock it gets goes unused.)
+pub(crate) fn clock_for(s: &Session, setup: &Setup, call_id: &str) -> CallClock {
+    match setup {
+        Setup::Resume(..) => s
+            .resuming
+            .as_ref()
+            .filter(|r| r.call_id == call_id)
+            .map(|r| r.rc.clock.clone())
+            .unwrap_or_default(),
+        Setup::Start { .. } | Setup::Answer { .. } => CallClock::new(),
+    }
+}
+
+/// How a call being set up came to be — which decides whose switches it runs with and what
+/// must still be there, under the install lock, for it to be installed.
+pub(crate) enum Setup {
+    /// We placed it (`call_start`): new switches; `CallSlot` holds the account meanwhile.
+    /// With the offer's ring deadline (local seconds), which its ring-out keeps to
+    /// (`call::ring_out`).
+    Start { ring_expires_at: u64 },
+    /// We answered and won: new switches; installed only by taking the won claim from
+    /// `Session::answering` (see there). With whether the caller's offer advertised
+    /// `client_core::media::RESUME2_CAP`.
+    Answer { peer_resumes: bool },
+    /// It dropped and is coming back: the dropped call's toggles (see
+    /// [`crate::call::switches`]); installed only by taking it from `Session::resuming`.
+    /// With when the drop's resume window closes.
+    Resume(client_core::media::MediaToggles, tokio::time::Instant),
+}
+
+impl Setup {
+    /// Whether this session is an outgoing ring, bounded by the ring timeout — a call we
+    /// placed, never a resume (which the pair's owner joins as the caller) — and the ring's
+    /// deadline if it is.
+    pub(crate) fn ring_out(&self, caller: bool) -> Option<u64> {
+        match self {
+            Setup::Start { ring_expires_at } if caller => Some(*ring_expires_at),
+            _ => None,
+        }
+    }
+
+    /// How long this session waits in its room for the peer to join, when that is not the
+    /// ordinary [`client_core::media::PEER_JOIN_GIVEUP`] (an answered call's: its caller is
+    /// in the room already). A resume, as long as its window lasts: the other end may join
+    /// late, when its network is back. A call we placed, for as long as the callee can still
+    /// answer it, and then the ordinary wait for the winner (`call::ring_out::join_giveup`).
+    pub(crate) fn join_giveup(&self) -> Option<std::time::Duration> {
+        match self {
+            Setup::Resume(_, deadline) => {
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            }
+            Setup::Start { ring_expires_at } => Some(crate::call::ring_out::join_giveup(
+                *ring_expires_at,
+                now_secs(),
+            )),
+            Setup::Answer { .. } => None,
+        }
+    }
 }
 
 /// Send a final outcome to every verified peer device. Network-free: the sealed copies

@@ -40,6 +40,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+use http::{build_http, Traffic};
+
 mod api;
 pub mod attest;
 pub mod call;
@@ -51,11 +53,16 @@ pub mod callstore;
 pub mod devicekey;
 mod events;
 pub mod groupcall;
+pub mod groupshare;
 pub mod history;
+mod http;
 pub mod media;
 pub mod multidevice;
 mod padding;
+mod patience;
 mod quicmedia;
+pub mod relayclock;
+pub mod sealorder;
 mod subscribe;
 mod types;
 mod wire;
@@ -67,13 +74,17 @@ pub use history::{
     ContactPin, Conversation, DeliveryStatus, Direction, GroupAdmin, GroupEpochOutcome,
     GroupRecord, History, StoredMessage,
 };
-pub use subscribe::{Subscription, KEEPALIVE_IDLE_SECS, WATCHDOG_IDLE_SECS};
+pub use patience::{PatientBatch, Reuse, PATIENCE, ROUTE_REUSE};
+pub use subscribe::{
+    SocketChallenge, Subscription, KEEPALIVE_IDLE_SECS, URGENT_KEEPALIVE, URGENT_WATCHDOG,
+    WATCHDOG_IDLE_SECS,
+};
 pub(crate) use types::KtProofResponse;
 pub use types::*;
 pub(crate) use wire::{
     ack_frame, build_envelope, envelope_expiry_for, wake_class_for, ChatPayload,
 };
-pub use wire::{decode_frame, Decoded};
+pub use wire::{decode_frame, Decoded, DropReason, Dropped};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -179,6 +190,17 @@ pub enum ContactOutcome {
     },
 }
 
+/// What [`Client::check_contact`] found: an outcome, or a session still to start.
+#[derive(Debug, Clone)]
+pub enum ContactCheck {
+    Done(ContactOutcome),
+    Start {
+        discovered: Discovered,
+        /// No key was pinned for the contact: [`ContactOutcome::New`].
+        first: bool,
+    },
+}
+
 /// Result of [`Client::audit_own_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditOutcome {
@@ -188,33 +210,6 @@ pub enum AuditOutcome {
     RogueKey { published_identity_key: String },
     /// We are not registered in the log.
     NotRegistered,
-}
-
-/// Build the HTTP client, attaching the access token as a default header when present
-/// (marked sensitive so proxies/logging layers redact it) and routing through the
-/// SOCKS5 proxy when one is set.
-fn build_http(access_token: Option<&str>, proxy: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder();
-    if let Some(token) = access_token {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(mut v) = reqwest::header::HeaderValue::from_str(token) {
-            v.set_sensitive(true);
-            headers.insert(ACCESS_HEADER, v);
-        }
-        builder = builder.default_headers(headers);
-    }
-    if let Some(url) = proxy {
-        // FAIL CLOSED: when a proxy is configured but its URL doesn't parse (corrupted
-        // prefs edited outside the app — the settings path validates before saving),
-        // every request must fail rather than silently go direct. A Tor user's traffic
-        // leaking to the network unproxied is strictly worse than an outage, so the
-        // fallback proxy is a guaranteed-dead loopback port.
-        let p = reqwest::Proxy::all(url).unwrap_or_else(|_| {
-            reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static fallback proxy parses")
-        });
-        builder = builder.proxy(p);
-    }
-    builder.build().expect("reqwest client builds")
 }
 
 /// Plain HTTPS GET returning the body, honoring the same fail-closed SOCKS proxy
@@ -237,7 +232,7 @@ pub async fn http_get_bytes_progress(
     max_len: usize,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> std::result::Result<Vec<u8>, String> {
-    let client = build_http(None, proxy);
+    let client = build_http(None, proxy, Traffic::Bulk);
     let resp = client
         .get(url)
         .send()
@@ -284,10 +279,44 @@ fn normalize_proxy(proxy: Option<String>) -> Option<String> {
     Some(format!("socks5h://{rest}"))
 }
 
+#[cfg(test)]
+mod onion_tests;
+
+/// Where Tor listens when nobody says otherwise: the `tor` daemon's default SOCKS port,
+/// which is also Orbot's on Android. (Tor Browser's bundled Tor uses 9150 — that one
+/// has to be entered by hand.)
+pub const TOR_DEFAULT_PROXY: &str = "socks5h://127.0.0.1:9050";
+
+/// Is this relay address a Tor onion service?
+pub fn is_onion_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.split_once("://").map_or(lower.as_str(), |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    host.ends_with(".onion") && host.len() > ".onion".len()
+}
+
+/// The proxy a connection to `base_url` actually uses.
+///
+/// An onion address exists only inside Tor, so a relay at one is **never** dialled
+/// directly: with no proxy configured it goes to [`TOR_DEFAULT_PROXY`]. That is not a
+/// convenience so much as the only safe reading of "no proxy" here — a direct attempt
+/// cannot succeed, and before failing it hands the onion name to the system's DNS
+/// resolver, telling whoever runs that resolver which hidden service this device was
+/// trying to reach (RFC 7686 forbids exactly that lookup). If Tor is not running the
+/// connection is refused on loopback and nothing leaves the machine.
+fn effective_proxy(base_url: &str, proxy: Option<String>) -> Option<String> {
+    normalize_proxy(proxy).or_else(|| is_onion_url(base_url).then(|| TOR_DEFAULT_PROXY.to_string()))
+}
+
 /// A handle to one relay. `pinned_kt_key` is the server's Key Transparency public key,
 /// shipped to the client out-of-band (config/build) — the root of all key-binding trust.
 pub struct Client {
+    /// Ordinary requests: connect and answer bounded (see [`http`]).
     http: reqwest::Client,
+    /// Uploads of unbounded size: only the connect is bounded.
+    bulk: reqwest::Client,
     base_url: String,
     ws_url: String,
     pinned_kt_key: String,
@@ -301,6 +330,9 @@ pub struct Client {
     /// would leak the real IP the proxy is hiding); calls fall back to relay-bridged
     /// WebSocket media transparently.
     proxy: Option<String>,
+    /// Rate refusals seen from this relay, and the short reuse of resolved device routes
+    /// (see `patience`).
+    rate: patience::RateState,
 }
 
 impl Client {
@@ -320,23 +352,42 @@ impl Client {
         access_token: Option<String>,
     ) -> Self {
         let access_token = access_token.filter(|t| !t.trim().is_empty());
+        let base_url = base_url.into();
+        // An onion relay is proxied from the first request, whether or not the caller
+        // goes on to call `with_proxy` (see `effective_proxy`).
+        let proxy = effective_proxy(&base_url, None);
+        // Call deadlines are spoken in this relay's time (see `relayclock`); a reading
+        // taken from some other relay must not carry over to it.
+        relayclock::global().bind(&base_url);
         Self {
-            http: build_http(access_token.as_deref(), None),
-            base_url: base_url.into(),
+            http: build_http(access_token.as_deref(), proxy.as_deref(), Traffic::Ordinary),
+            bulk: build_http(access_token.as_deref(), proxy.as_deref(), Traffic::Bulk),
+            base_url,
             ws_url: ws_url.into(),
             pinned_kt_key: pinned_kt_key.into(),
             access_token,
-            proxy: None,
+            proxy,
+            rate: Default::default(),
         }
     }
 
     /// Route every relay connection (HTTP + WebSocket) through a SOCKS5 proxy —
     /// typically Tor (`socks5://127.0.0.1:9050`, Orbot on Android). Consuming builder:
-    /// call right after construction. `None`/empty clears. See the `proxy` field for
-    /// the QUIC-disable side effect.
+    /// call right after construction. `None`/empty clears — except for an onion relay,
+    /// which falls back to [`TOR_DEFAULT_PROXY`] and is never dialled directly. See the
+    /// `proxy` field for the QUIC-disable side effect.
     pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
-        self.proxy = normalize_proxy(proxy);
-        self.http = build_http(self.access_token.as_deref(), self.proxy.as_deref());
+        self.proxy = effective_proxy(&self.base_url, proxy);
+        self.http = build_http(
+            self.access_token.as_deref(),
+            self.proxy.as_deref(),
+            Traffic::Ordinary,
+        );
+        self.bulk = build_http(
+            self.access_token.as_deref(),
+            self.proxy.as_deref(),
+            Traffic::Bulk,
+        );
         self
     }
 
@@ -451,6 +502,14 @@ pub(crate) fn seal_payload_to(
     payload: &ChatPayload,
     msg_id: &str,
 ) -> Result<Envelope> {
+    // A call deadline leaves this device in the RELAY's time, not ours: the recipient's
+    // clock and the relay's own expiry check are then compared against a clock they
+    // share with us, instead of one they are merely assumed to agree with (see
+    // `relayclock`). This is the single choke point every sealed payload passes, so no
+    // call signal can be built around it. A no-op for anything that is not a call
+    // signal, and for a device whose clock already agrees with the relay.
+    let rebased = payload.in_relay_time(relayclock::offset_secs());
+    let payload = rebased.as_ref().unwrap_or(payload);
     let json = serde_json::to_vec(payload).map_err(|e| ClientError::Protocol(e.to_string()))?;
     let wire = STANDARD_NO_PAD.encode(padding::pad(&json));
     let cipher = account
@@ -459,7 +518,7 @@ pub(crate) fn seal_payload_to(
         .map_err(|e| ClientError::Crypto(e.to_string()))?;
     let to = IdentityHash::from_hex(mailbox_hash)
         .ok_or_else(|| ClientError::Protocol("bad mailbox hash".into()))?;
-    Ok(Envelope {
+    let envelope = Envelope {
         to,
         ciphertext: serde_json::to_string(&cipher)
             .map_err(|e| ClientError::Protocol(e.to_string()))?,
@@ -468,20 +527,23 @@ pub(crate) fn seal_payload_to(
         expires_at: envelope_expiry_for(payload),
         wake: wake_class_for(payload),
         raw_identifier: None,
-    })
+    };
+    sealorder::sealed(
+        &account.ratchet_ref().identity_key(),
+        &envelope,
+        crypto_core::ratchet::ratchet_chain(&cipher),
+    );
+    Ok(envelope)
 }
 
 /// The connected+authenticated WebSocket stream type.
 pub(crate) type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Current unix time in seconds.
+/// Current unix time in seconds, on this device's clock (see
+/// [`relayclock::device_now`] for the one case where that is not the system clock).
 fn now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    relayclock::device_now()
 }
 
 /// A random 32-hex-char (128-bit) message id for dedup / delivery receipts. 128 bits

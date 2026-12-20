@@ -115,6 +115,49 @@ self-signed certificate that clients pin via `GET /v1/call/quic`). If the port i
 unreachable, calls silently use the WebSocket path — video/voice still work, just
 with TCP's head-of-line blocking on lossy links.
 
+## Onion service (reachable over Tor only, or as well)
+
+A relay can be published as a Tor onion service — instead of a public domain, or next
+to one. Users then need no trust in DNS or a certificate authority, the relay never
+learns anyone's network address, and the relay's own location is hidden from its users.
+
+**Server.** Tor publishes the service and hands connections to a loopback port:
+
+```
+# /etc/tor/torrc
+HiddenServiceDir /var/lib/tor/sona/
+HiddenServicePort 80 127.0.0.1:8480
+HiddenServiceExportCircuitID haproxy
+```
+
+`systemctl restart tor`, then `cat /var/lib/tor/sona/hostname` is the relay's address.
+Back up `HiddenServiceDir`: its key *is* the address, and losing it means every user
+has to be given a new one.
+
+Port 8480 is `deploy/Caddyfile.onion`, a small plain-HTTP site that forwards to the
+relay. Do **not** point `HiddenServicePort` straight at the relay, and do not drop the
+`HiddenServiceExportCircuitID` line: Tor delivers every onion connection from
+`127.0.0.1`, so without the per-circuit address that line provides, all onion users
+look like one client and share one rate-limit bucket and one `MAX_WS_PER_IP` allowance
+(16 sockets, for everybody). The comments in that file explain the mechanism.
+
+Nothing else changes. `PROD=1` stays on. QUIC media is not offered over Tor (it is UDP);
+calls use the WebSocket media path, which works but with Tor's latency. Push wakes
+(FCM / UnifiedPush) are outbound requests the relay makes itself and are unaffected —
+though a relay that hides its location should think about whether it wants to make
+them at all.
+
+**Clients.** Enter the address on the connect screen; `http://` is selected
+automatically, because the onion service is the encrypted channel and there is no
+certificate to check. Sona routes an onion relay through Tor and never tries it
+directly — Tor (desktop) or Orbot (Android) must be running, by default on
+`127.0.0.1:9050`; a different port (Tor Browser's is 9150) goes under *Advanced → Tor /
+SOCKS proxy*. The relay invite QR works unchanged and carries the onion address.
+
+An onion address is self-authenticating, but the Key Transparency key is still pinned
+and still worth confirming out-of-band: it is what detects a relay that lies about
+users' keys, which reaching the right server does not rule out.
+
 ## Private relays (ACCESS_MODE)
 
 By default anyone who finds your relay can use it. If you run it for a closed circle,
@@ -156,8 +199,25 @@ linked devices are never gated. Use it when members may reach the relay but you 
 want to control who *joins* — every new account grows the permanent KT log. Consumed
 codes persist in the database; add fresh ones and restart to invite more people.
 
-**Auditing a private relay** still works — give the auditor the token:
-`SONA_ACCESS_TOKEN=<token>` in the `sona-auditor` unit's environment.
+**Auditing a private relay** still works, but the auditor has to be given the token: it
+is a separate service and never reads the relay's own configuration. Every auditor of a
+private relay — the co-located one included — needs
+
+* `SONA_ACCESS_TOKEN=<token>`, one of the relay's `RELAY_ACCESS_TOKENS`. Keep it in a
+  root-only file of its own (bare-metal: `/etc/sona/auditor.env`, mode 600, which
+  `deploy/bootstrap-vps.sh` creates empty and the unit reads). Do **not** point the
+  auditor at the relay's env file: that would hand it the KT signing key.
+* `SONA_RELAY_URL` set to the relay's **public** `https://` URL. In `PROD` the relay
+  refuses key-log reads that carry no `X-Real-IP` (`403 no trusted client address`),
+  and only the reverse proxy sets that header — an auditor pointed straight at the
+  relay's port can fetch the public key and nothing else.
+
+Update the auditor's token whenever you rotate the relay's. Then check it:
+`journalctl -u sona-auditor -n 5` shows `baseline pinned` once and `log unchanged: head
+matches` or `log grew … verified` every five minutes. An auditor that is failing says why
+(`HTTP 401 — … set SONA_ACCESS_TOKEN`, `HTTP 403 — … point SONA_RELAY_URL at the public
+URL`) and, under systemd, restarts every 30 seconds until it is fixed — a busy
+`sona-auditor` journal is a broken witness, not a noisy one.
 
 Two honest caveats:
 
@@ -200,7 +260,11 @@ install -m 755 target/release/sona-auditor /usr/local/bin/
 install -m 644 deploy/sona-auditor.service /etc/systemd/system/
 systemctl edit sona-auditor   # set SONA_RELAY_URL + (ideally) SONA_KT_PUBKEY
 systemctl enable --now sona-auditor
+journalctl -u sona-auditor -n 5   # "baseline pinned: size N" = it is witnessing
 ```
+
+`SONA_RELAY_URL` is the public `https://` URL clients use. If the relay is private, the
+auditor needs the access token as well — see "Auditing a private relay" above.
 
 Every ~5 minutes it verifies your log only ever grew. If your relay ever serves a
 rewritten, rolled-back, or forked log, the auditor writes an evidence file containing
@@ -219,9 +283,21 @@ Back up continuously (see below) and treat KT-log restore as an incident, not ro
   pairing is exactly what the at-rest encryption exists to prevent.
 * A lost database loses queued (undelivered) messages and the KT log history; message
   history was never on the server to lose.
-* **A lost `STORAGE_KEY` is now equivalent to a lost database** (minus the KT log). It
-  keys the blind index over the mailbox-hash columns as well as the blobs, so a database
-  opened under a different key finds nothing at all.
+* **What a crash loses.** By default nothing that was acknowledged: every write, queued
+  messages included, waits for the disk before the relay answers. A queued message waits
+  for its commit on its own: the message queue has a writer of its own (a second
+  connection to the same file, committing whatever arrived meanwhile in one transaction),
+  so a slow disk delays that message's sender — not every other request, as it did up to
+  0.1.71, when every message was written under the relay's global lock (with a disk kept
+  busy by another writer a queued message was measured taking up to 8 s, every request
+  waiting behind it). `QUEUE_SYNC=normal` makes those commits not wait for the disk
+  (SQLite `synchronous=NORMAL` in WAL mode); everything else (the KT log above all, keys,
+  registrations) still waits. What it buys now: a shorter wait for the senders themselves
+  on a busy disk (25–62 ms instead of seconds in the 0.1.71 measurement). What it costs:
+  an OS crash or power cut — not a relay crash or restart — can lose the last seconds of
+  queued messages, which their senders were told the relay had and will not send again.
+  Turn it on only if `REQ_LOG=1` shows `commit=` times in the hundreds of milliseconds on
+  `POST /v1/messages`.
 
 ## Upgrading past the at-rest blind index (one-time)
 
@@ -243,6 +319,34 @@ The relay itself logs no usernames, no message content, and **no IP addresses** 
 only place a client identifier is even touched is the in-memory rate limiter, which
 keys on a salted hash and forgets everything on restart. Nothing IP-shaped is ever
 written to the database or to stdout.
+
+Three debugging switches add lines to that output, each **off by default** and meant
+for a debugging window, not for good (set them in `/etc/sona/relay.env`, restart, and
+remove them afterwards):
+
+| Switch | One line per | What a line holds |
+|---|---|---|
+| `REQ_LOG=1` | HTTP request | UTC time, method, the route *template* (`/v1/kt/proof/{hash}` — never the path), status, time in the handler and how much of it went to reading the body, waiting for and holding the state lock, the database, and the message queue's commit; plus a line when the server's runtime stalls or a lock is held long outside a request |
+| `CALL_LOG=1` | call-room join/leave | the first 8 characters of the room id |
+| `WAKE_LOG=1` | push-wake decision | the first 8 characters of the recipient mailbox hash and the wake class |
+
+A `REQ_LOG` line's `db=` is the time the request held the database under the state lock
+(and `lock_wait=` the time it queued behind others holding that lock); `commit=` is the time
+it then waited, with the lock released, for the message queue's writer to commit what it
+queued (`POST /v1/messages`, attachment uploads, account deletion). Long `commit=` times mean a slow disk is
+delaying the senders — see `QUEUE_SYNC` under "Backups"; only they wait. Long `lock_wait=`
+times on cheap requests, or long `db=` times, are the writes still made under the lock
+(registrations, key uploads, device-linking blobs): those hold the whole relay up.
+
+`REQ_LOG` is on for exactly `1`, `true` or `on` (any case); unset, empty, `0`, `false` and
+`off` leave it off, and any other value leaves it off with one warning line at startup.
+`CALL_LOG` and `WAKE_LOG` are on for any value other than empty and `0` — `CALL_LOG=off`
+switches it **on**; to turn them off, remove the line.
+
+None of them writes an address, an account, a token, a payload size or content. What
+`REQ_LOG` adds is "a request of this kind was served at this time" — the relay sees that
+anyway, but by default it does not write it down; `CALL_LOG` and `WAKE_LOG` carry short
+prefixes of identifiers and are the more sensitive two.
 
 **But your reverse proxy logs IPs by default.** nginx's default `access_log` and
 Caddy's default JSON logs record every client IP with a timestamp — including every

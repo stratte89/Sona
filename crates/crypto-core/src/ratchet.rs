@@ -284,6 +284,9 @@ impl RatchetEngine {
     ///   fails cleanly without yielding plaintext.)
     ///
     /// Returns `(sender_identity_key_b64, plaintext)`.
+    ///
+    /// When this fails, [`prekey_sender`] still names the sending device of a pre-key
+    /// message (it travels in the clear); a normal message names nobody.
     pub fn decrypt_unattributed(
         &mut self,
         msg: &CiphertextMessage,
@@ -425,6 +428,28 @@ impl RatchetEngine {
 impl Default for RatchetEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The sending device's identity key (base64) of a **pre-key** message — which carries it
+/// in the clear — read without opening the message. `None` for a normal ratchet message
+/// (it names nobody) or a malformed one. For attributing a message that failed to open.
+pub fn prekey_sender(msg: &CiphertextMessage) -> Option<String> {
+    let body = vodozemac::base64_decode(&msg.body).ok()?;
+    match OlmMessage::from_parts(msg.message_type as usize, &body).ok()? {
+        OlmMessage::PreKey(pre_key) => Some(pre_key.identity_key().to_base64()),
+        OlmMessage::Normal(_) => None,
+    }
+}
+
+/// The sending chain a sealed message was sealed on: its ratchet key (base64), read without
+/// opening it. Two messages of one session with the same key are on one chain; a new key is
+/// a ratchet turn. `None` for a malformed message.
+pub fn ratchet_chain(msg: &CiphertextMessage) -> Option<String> {
+    let body = vodozemac::base64_decode(&msg.body).ok()?;
+    match OlmMessage::from_parts(msg.message_type as usize, &body).ok()? {
+        OlmMessage::PreKey(pre_key) => Some(pre_key.message().ratchet_key().to_base64()),
+        OlmMessage::Normal(message) => Some(message.ratchet_key().to_base64()),
     }
 }
 

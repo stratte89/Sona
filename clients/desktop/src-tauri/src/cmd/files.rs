@@ -106,6 +106,10 @@ pub(crate) async fn send_attachment_inner(
     // Multi-device: fan the reference out to every recipient device AND self-sync it to
     // our own devices via the durable outbox (attachments previously skipped fan-out
     // entirely — linked devices never saw them).
+    // In this conversation's order from here (the upload above did not hold it up), with
+    // the KT resolves made before the session lock (`cmd::patient`).
+    let _turn = cmd::patient::conversation_turn(&format!("u:{}", contact.username)).await;
+    cmd::patient::warm_routes(&state.inner, vec![contact.username.clone()]).await;
     let (msg_id, sent_at) = {
         let mut s = state.inner.lock().await;
         if s.multi_device {
@@ -121,23 +125,12 @@ pub(crate) async fn send_attachment_inner(
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-            let jitter = if fan.deferred.is_empty() {
-                None
-            } else {
-                let j = self_sync_jitter_secs();
-                sess.history
-                    .outbox_push(fan.deferred.clone(), now_secs() + j);
-                Some(j)
-            };
+            // Self-sync copies queued durably first (`cmd::patient`).
+            let jitter = cmd::patient::queue_self_sync(sess, &fan.deferred);
             sess.persist()?;
             drop(s);
-            client
-                .post_envelopes(&fan.immediate)
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(j) = jitter {
-                spawn_outbox_drain(state.inner.clone(), client.clone(), j + 1);
-            }
+            cmd::patient::post_fanout(&state.inner, &client, &fan.immediate, &fan.deferred, jitter)
+                .await?;
             (fan.msg_id, fan.sent_at)
         } else {
             let expire = Some(s.history.timer(&contact.identity_key).unwrap_or(0));
@@ -148,7 +141,7 @@ pub(crate) async fn send_attachment_inner(
             s.persist()?;
             drop(s);
             client
-                .post_envelope(&prepared.envelope)
+                .post_envelope_patient(&prepared.envelope)
                 .await
                 .map_err(|e| e.to_string())?;
             (prepared.msg_id, prepared.sent_at)

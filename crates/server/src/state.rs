@@ -23,6 +23,38 @@ pub const UPLOAD_BYTES_PER_WINDOW: u64 = 256 * 1024 * 1024;
 /// Blob/sync download bytes allowed per client per window.
 pub const DOWNLOAD_BYTES_PER_WINDOW: u64 = 1024 * 1024 * 1024;
 
+/// Envelopes one client address may post to `/v1/messages` per minute.
+///
+/// It was the generic 60/min, and honest chatting spent it. One typed message between two
+/// accounts with a phone and a desktop each is a copy per recipient device, a self-sync
+/// copy, a typing start and stop per recipient device, a delivery receipt from each of
+/// their devices and a read receipt fanned to ours: at a message every two seconds on both
+/// sides that is ~330 a minute from the busier device, ~720 for two such people behind one
+/// home address. In a group of five (two devices each) one such message is 9 copies and 16
+/// typing signals: ~750 a minute for one fast group chatter, ~1500 for two behind one
+/// address. This is above all of that. It is not what bounds a flood's storage — that is
+/// [`MESSAGE_BYTES_PER_MINUTE`] and the per-mailbox depth and byte caps.
+pub const MESSAGES_PER_MINUTE: u32 = 1800;
+
+/// Envelope bytes one client address may put into mailboxes per minute: exactly the old
+/// worst case (60 envelopes at the 64 KiB body cap), so raising the count above did not
+/// raise how fast one address fills the relay's memory and disk. Honest traffic is small
+/// envelopes — 720 of them are about a megabyte.
+pub const MESSAGE_BYTES_PER_MINUTE: u64 = 60 * crate::http::MAX_BODY_BYTES as u64;
+
+/// KT and directory reads (`/v1/kt/*`, `/v1/callkey/{hash}`) one client address may make
+/// per minute. A 0.1.72 client reuses a resolve while the log's tree head is unchanged:
+/// one read per message sent (the head), and a resolve (two reads per account) only when
+/// the log moved — ~30 reads a minute from a device in a fast chat on a quiet log, a few
+/// times that where accounts change often, ~120 for two such chatters behind one address
+/// on a busy one. A 0.1.71 client re-reads both accounts for every message and read
+/// receipt it sends — ~240 a minute from one device in a fast chat, which this still
+/// covers; two of those behind one address (~480) are refused part of the time and show
+/// "Send failed" as before. The cost:
+/// a wordlist walk from one address checks up to 5 names a second instead of 1 (SP-04 — an
+/// address was never the bound for a walker with many).
+pub const KT_READS_PER_MINUTE: u32 = 300;
+
 /// A user's published directory record. All values are public key material (base64).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectoryEntry {
@@ -79,6 +111,12 @@ pub struct Inner {
     /// several (multiple devices / tabs), so each hash maps to a list of senders.
     pub live: HashMap<String, Vec<UnboundedSender<String>>>,
     pub rate: RateLimiter,
+    /// `/v1/messages`, per client: envelopes ([`MESSAGES_PER_MINUTE`]) and their bytes
+    /// ([`MESSAGE_BYTES_PER_MINUTE`]).
+    pub msg_rate: RateLimiter,
+    pub msg_bytes: ByteBudget,
+    /// The metered KT/directory reads, per client ([`KT_READS_PER_MINUTE`]).
+    pub kt_read_rate: RateLimiter,
     /// Separate, stricter limiter for the account-creation surface (`/register`,
     /// `/challenge`). These grow permanent/at-rest state, so they get their own tighter
     /// budget independent of the message-send limiter (M-3).
@@ -152,6 +190,33 @@ pub struct Inner {
     /// when there is no `db` (tests / ephemeral runs); with a `db` the durable
     /// `used_invites` table is authoritative, so a restart cannot resurrect a code.
     pub used_invites: std::collections::HashSet<String>,
+}
+
+impl Inner {
+    /// Make the message-queue writes that match a change just made to `store`, then run
+    /// `after` (live frames for the sockets). Call it under the state lock, right where
+    /// the queue changed: the writes are applied in exactly this order (see `db::queue`).
+    /// With `wait`, the returned handle resolves once they are committed — await it after
+    /// the lock is released, and only then tell a sender its message is held.
+    ///
+    /// Without a database (tests, ephemeral relays) there is nothing to write: `after`
+    /// runs at once.
+    pub(crate) fn queue(
+        &self,
+        ops: Vec<crate::db::queue::Op>,
+        after: Option<crate::db::queue::After>,
+        wait: bool,
+    ) -> crate::db::queue::Committed {
+        match &self.db {
+            Some(db) => db.submit(ops, after, wait),
+            None => {
+                if let Some(after) = after {
+                    after(true);
+                }
+                crate::db::queue::Committed::done()
+            }
+        }
+    }
 }
 
 /// Static-ish configuration. `prod` turns on origin enforcement; `rate_salt` keys the
@@ -296,6 +361,17 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Take the global state lock; timed for the request log (`crate::reqlog`) when it
+    /// is on, a plain `lock().unwrap()` when it is off.
+    pub fn lock_inner(&self) -> crate::reqlog::Timed<'_, Inner> {
+        crate::reqlog::lock(&self.inner, crate::reqlog::Kind::State)
+    }
+
+    /// Take the call-room lock, timed like [`Self::lock_inner`].
+    pub fn lock_calls(&self) -> crate::reqlog::Timed<'_, crate::call::CallRooms> {
+        crate::reqlog::lock(&self.calls, crate::reqlog::Kind::Calls)
+    }
+
     /// Build state with a freshly generated Key Transparency key. Fine for tests and a
     /// first boot; production should persist and reload the key via [`Self::with_kt`].
     pub fn new(config: Config) -> Self {
@@ -311,7 +387,7 @@ impl AppState {
     /// Build durable state: replay the KT log, message queue, and directory from the
     /// encrypted database so a restart resumes exactly where it left off. `kt` must
     /// already carry the persisted signing key (so the pinned public key is stable).
-    pub fn persistent(config: Config, mut kt: KtLog, db: Db) -> Self {
+    pub fn persistent(config: Config, mut kt: KtLog, mut db: Db) -> Self {
         let t = now();
         let _ = db.prune_expired(t);
         // Before replay: a takeover accepted under a shorter configured grace must
@@ -340,10 +416,22 @@ impl AppState {
             }
         }
 
+        // Every row the queue holds on disk is held in memory too (an ack deletes a row only
+        // if memory held its message): loaded rows are on disk already, and a row the
+        // mailbox's bounds shed while reloading goes from the disk as well.
         let mut store = MessageStore::new();
         if let Ok(messages) = db.load_messages(t) {
             for env in messages {
-                let _ = store.enqueue(env, t);
+                let to = env.to.as_str().to_owned();
+                let Ok(loaded) = store.enqueue(env, t) else {
+                    continue;
+                };
+                if let Some(durable) = loaded.durable {
+                    durable.settle(true);
+                }
+                for msg_id in loaded.evicted {
+                    let _ = db.delete_message(&to, &msg_id);
+                }
             }
         }
 
@@ -360,6 +448,9 @@ impl AppState {
             }
         }
 
+        // Loaded: from here on the message queue's writes go to their own writer, off
+        // the state lock (`db::queue`).
+        db.start_queue_writer();
         let state = Self::assemble(config, kt, store, directory, Some(db));
         {
             let mut inner = state.inner.lock().unwrap();
@@ -392,9 +483,15 @@ impl AppState {
                 store,
                 challenges: ChallengeStore::default(),
                 live: HashMap::new(),
-                // 60 message-sends per minute per client is generous for a human and
-                // still bounds a flood. Fail-closed once exceeded.
+                // 60 per minute per client and bucket for everything without a budget of
+                // its own (uploads, bundle fetches, call joins, sync, GIFs) — generous
+                // for a human, still bounds a flood. Fail-closed once exceeded.
                 rate: RateLimiter::new(60, 60),
+                // Chat traffic and KT reads have budgets sized from what honest
+                // multi-device chatting costs (see the constants).
+                msg_rate: RateLimiter::new(MESSAGES_PER_MINUTE, 60),
+                msg_bytes: ByteBudget::new(MESSAGE_BYTES_PER_MINUTE, 60),
+                kt_read_rate: RateLimiter::new(KT_READS_PER_MINUTE, 60),
                 // Registration/challenge are rarer and grow permanent state — 20/min per
                 // client is plenty for real logins while blunting a mass-claim flood.
                 auth_rate: RateLimiter::new(20, 60),

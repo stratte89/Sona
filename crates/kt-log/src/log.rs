@@ -76,8 +76,12 @@ impl KtLog {
     /// Generate a fresh signing key (use [`verifying_key`](Self::verifying_key) to pin it
     /// into clients). Convenient for tests and first boot.
     pub fn generate() -> Self {
-        use rand::rngs::OsRng;
-        Self::new(SigningKey::generate(&mut OsRng))
+        // Seeded straight from the OS CSPRNG (ed25519-dalek 3 takes a newer `rand_core`
+        // than this workspace's `rand`, so the seed is drawn here rather than by it).
+        use rand::RngCore;
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        Self::new(SigningKey::from_bytes(&seed))
     }
 
     /// Load a log with a signing key restored from a base64 32-byte seed (as produced by
@@ -356,10 +360,9 @@ mod tests {
     use super::*;
     use crate::{b64e, verify};
     use ed25519_dalek::Signer;
-    use rand::rngs::OsRng;
 
     fn signer() -> (SigningKey, String) {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let vk = b64e(sk.verifying_key().as_bytes());
         (sk, vk)
     }

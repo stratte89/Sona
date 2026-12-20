@@ -8,35 +8,6 @@ pub(crate) fn emit_conn(alias: &Option<String>, up: bool) {
     eng().conn(alias.is_none(), up);
 }
 
-/// Post every due outbox envelope, dropping the accepted ones from the outbox. The
-/// outbox holds self-sync copies (awaiting their privacy jitter) and failed forwards;
-/// entries survive an app close/kill and drain here at the next opportunity — this is
-/// what keeps linked devices' history convergent. Best-effort per envelope: a failed
-/// post stays queued for the next pass.
-pub(crate) async fn drain_outbox(inner: &Arc<Mutex<Session>>, client: &Arc<Client>) {
-    drain_call_outbox(inner, client).await;
-    let due = {
-        let s = inner.lock().await;
-        s.history.outbox_due(now_secs())
-    };
-    if due.is_empty() {
-        return;
-    }
-    let mut posted = Vec::new();
-    for env in due {
-        if client.post_envelope(&env).await.is_ok() {
-            posted.push(env);
-        }
-    }
-    if !posted.is_empty() {
-        let mut s = inner.lock().await;
-        for env in &posted {
-            s.history.outbox_ack(env);
-        }
-        let _ = s.persist();
-    }
-}
-
 /// Spawn the disappearing-messages reaper: delete every message whose `delete_at`
 /// passed, re-seal history, and nudge the UI to repaint. Runs once immediately (so
 /// messages that expired while the app was closed/locked never render after unlock),
@@ -77,16 +48,6 @@ pub(crate) fn spawn_reaper(
                 _ = stop_rx.changed() => break,
             }
         }
-    });
-}
-
-/// Spawn a one-shot outbox drain after `delay_secs` (the self-sync jitter). The durable
-/// copy is already in the outbox — if this task never runs (app killed), the periodic
-/// drain or the next unlock posts it instead.
-pub(crate) fn spawn_outbox_drain(inner: Arc<Mutex<Session>>, client: Arc<Client>, delay_secs: u64) {
-    eng().spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-        drain_outbox(&inner, &client).await;
     });
 }
 
@@ -155,16 +116,20 @@ pub(crate) fn spawn_subscriber(inner: &Arc<Mutex<Session>>, s: &mut Session) {
     // Disappearing-messages reaper: lives and dies with this session's delivery tasks.
     spawn_reaper(inner.clone(), stop_rx.clone());
     // Durable-outbox drain: once now (post anything a previous run left behind), then
-    // every 30s while unlocked — self-sync copies whose jitter elapsed, failed retries.
+    // every 30s while unlocked — self-sync copies whose jitter elapsed, failed retries. Each
+    // pass on its own task: one may wait out a refusal for minutes, the next still starts
+    // on time (it lines up behind it).
     {
         let inner = inner.clone();
         let client = client.clone();
         let mut stop = stop_rx.clone();
         eng().spawn(async move {
             loop {
-                drain_outbox(&inner, &client).await;
+                spawn_outbox_drain(inner.clone(), client.clone(), 0);
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    // Own-device copies queued behind others, by whatever path sealed them.
+                    _ = client.own_copies_queued() => {}
                     _ = stop.changed() => break,
                 }
             }
@@ -275,21 +240,17 @@ pub(crate) fn spawn_delivery_loop(
         let mut backoff = engine::Backoff::new();
         // Ensures drain bookkeeping runs on EVERY exit path of this task.
         let _drain_guard = drain.then(|| DrainGuard);
+        // A call being resumed makes this socket prove itself (see `delivery_link`).
+        let mut urgent_rx = crate::delivery_link::watch();
         'reconnect: loop {
             if *stop_rx.borrow() {
                 break;
             }
-            // (Re)establish the subscription. The lock is held for the auth round-trip
-            // only (challenge + signed nonce), once per connection.
-            let sub = {
-                let s = inner.lock().await;
-                let Some(account) = s.account.as_ref() else {
-                    break;
-                };
-                match &subscribe_hash {
-                    None => client.subscribe(account).await,
-                    Some(hash) => client.subscribe_as(account, hash).await,
-                }
+            // (Re)establish the subscription. The lock is held for the signature only — never
+            // across the network, where a dead path can hang for minutes.
+            let sub = crate::delivery_link::subscribe(&inner, &client, subscribe_hash.as_deref());
+            let Some(sub) = sub.await else {
+                break;
             };
             let mut sub = match sub {
                 Ok(sub) => sub,
@@ -351,6 +312,9 @@ pub(crate) fn spawn_delivery_loop(
             backoff.reset();
             emit_conn(&alias, true);
 
+            // The relay's clock, for the call deadlines in the frames to come (`call/route.rs`).
+            sync_clock_on_connect(&client, drain, alias.is_none()).await;
+
             // Drain mode: disconnect after the backlog is flushed and the socket has
             // been idle this long (the `ready` frame itself resets the timer, so the
             // window starts once the flush is done).
@@ -361,7 +325,7 @@ pub(crate) fn spawn_delivery_loop(
                 // and the drain-idle timeout below can only ever cancel the WAIT, never
                 // a decrypted-but-unacked frame).
                 let frame = tokio::select! {
-                    f = sub.next_frame() => f,
+                    f = crate::delivery_link::next_frame(&mut sub, &mut urgent_rx, &inner) => f,
                     _ = tokio::time::sleep(drain_idle), if drain => {
                         // Backlog flushed and nothing new: this wake is served.
                         sub.close().await;
@@ -387,6 +351,9 @@ pub(crate) fn spawn_delivery_loop(
                         }
                     }
                 };
+
+                // A stepped wall clock or a sleep makes that reading stale mid-connection.
+                refresh_stale_clock(&client, !drain && alias.is_none()).await;
 
                 // Short critical section: decrypt, apply, prepare the receipt, re-seal.
                 let mut ack_id: Option<String> = None;
@@ -420,36 +387,22 @@ pub(crate) fn spawn_delivery_loop(
                     };
                     match client_core::decode_frame(&text, account) {
                         client_core::Decoded::Event { event, ack_msg_id } => {
+                            crate::opened::note(&ack_msg_id);
                             // Blocked peer: drop silently (no record, no receipt) but ack
                             // so the relay doesn't keep redelivering it.
                             if s.history.peer_blocked(event.sender_identity_key()) {
                                 let _ = s.persist(); // ratchet advanced during decrypt
                                 ack_id = Some(ack_msg_id);
                                 false
-                            } else if let Some(uname) = event
-                                .attribution_claim()
-                                .and_then(|(sender_identity_key, sender_username)| {
-                                // Attribution self-heal: content from an unattributed
-                                // device key claiming a name we know would be silently
-                                // dropped by the request gate's spoof rule — but it may
-                                // simply be a device the contact linked (or their key
-                                // rotated) that we never resolved. Quarantine the event
-                                // and re-resolve the claimed account's roster
-                                // (KT-verified); replay happens on success. The frame is
-                                // acked — we own delivery of the quarantined copy now.
-                                    s.history.device_resolution_candidate(
-                                        sender_identity_key,
-                                        sender_username,
-                                    )
-                                })
+                            } else if let Some(resolve) =
+                                // Attribution self-heal: an event from an unattributed
+                                // device key claiming a name we know is quarantined and
+                                // the claimed account re-resolved (KT-verified); replay
+                                // happens on success. The frame is acked — we own
+                                // delivery of the quarantined copy now (`attr_heal`).
+                                crate::attr_heal::quarantine(&mut s, &event)
                             {
-                                let q = s.pending_attr.entry(uname.clone()).or_default();
-                                if q.len() < PENDING_ATTR_CAP {
-                                    q.push(event.clone());
-                                }
-                                if s.attr_inflight.insert(uname.clone()) {
-                                    attr_resolve = Some(uname);
-                                }
+                                attr_resolve = resolve;
                                 let _ = s.persist(); // ratchet advanced during decrypt
                                 ack_id = Some(ack_msg_id);
                                 false
@@ -722,23 +675,16 @@ pub(crate) fn spawn_delivery_loop(
                         }
                         // Permanently undecryptable: ack it out of the mailbox so it
                         // cannot poison delivery; persist any ratchet state change.
-                        client_core::Decoded::Ignore { ack_msg_id } => {
-                            // Never drop it SILENTLY. A desynced ratchet makes every
-                            // message from that peer vanish while both ends still report
-                            // "connected" — indistinguishable from nobody messaging us,
-                            // and the state cannot self-heal (see
-                            // `Client::reset_sessions_with`). An id means this really was
-                            // a message frame, not a malformed/irrelevant one; a non-prekey
-                            // message carries no cleartext sender, so we can flag THAT it
-                            // happened but never who from.
-                            if ack_msg_id.is_some() {
-                                undecryptable = true;
-                                crate::diag!(
-                                    "client: inbound message could not be decrypted — dropping it. \
-                                     A contact's secure session is likely desynced; reset it from \
-                                     that chat's settings."
-                                );
-                            }
+                        client_core::Decoded::Ignore {
+                            ack_msg_id,
+                            dropped,
+                        } => {
+                            // Never drop it SILENTLY: see `opened::warn_of_dropped`.
+                            undecryptable |= crate::opened::warn_of_dropped(
+                                &s.history,
+                                ack_msg_id.as_deref(),
+                                dropped.as_ref(),
+                            );
                             let _ = s.persist();
                             ack_id = ack_msg_id;
                             false
@@ -838,12 +784,18 @@ pub(crate) fn spawn_delivery_loop(
                     }
                 }
                 if let Some(env) = receipt {
-                    let _ = client.post_envelope(&env).await;
+                    // Refused for rate, it goes again once the relay admits us — without
+                    // holding up the next frame.
+                    let client = client.clone();
+                    eng().spawn(async move {
+                        let _ = client.post_envelope_patient(&env).await;
+                    });
                 }
-                // Forwards were queued durably above; drain posts + acks them (and any
+                // Forwards were queued durably above; a drain posts + acks them (and any
                 // other due outbox traffic) — a failure leaves them for the next pass.
+                // Spawned: its posts may wait out a refusal, the next frame must not.
                 if !forward_out.is_empty() {
-                    drain_outbox(&inner, &client).await;
+                    spawn_outbox_drain(inner.clone(), client.clone(), 0);
                 }
                 if let Some(sig) = call_sig {
                     handle_call_signal(&inner, &client, sig).await;

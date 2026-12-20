@@ -91,6 +91,7 @@ pub(super) struct Grabber {
 
 impl Grabber {
     pub(super) fn open() -> Result<Grabber, String> {
+        crate::crumb!("screen: connecting to the X server for capture");
         let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("X11: {e}"))?;
         let root = conn.setup().roots[screen_num].root;
         // 1.2 is where `create_segment` (server-allocated, fd-passed) arrives; the
@@ -289,8 +290,25 @@ fn window_title(conn: &RustConnection, w: Window) -> (String, String) {
     (title, app)
 }
 
-/// Resolve the user's choice into something grabbable, falling back to the primary
-/// monitor whenever the choice has gone away (a closed window, an unplugged head).
+/// Is this window still one the user has open?
+///
+/// The window manager's client list is the definition the picker itself uses, and it
+/// is the right one here: a minimised window stays on it, a closed one leaves — whether
+/// the toolkit destroyed the window or only withdrew it. Without such a list (no EWMH
+/// window manager) the best available answer is whether the X window still exists.
+pub(super) fn window_open(g: &Grabber, id: u32) -> bool {
+    let list = atom(&g.conn, "_NET_CLIENT_LIST")
+        .map(|a| prop_u32(&g.conn, g.root, a))
+        .unwrap_or_default();
+    if list.is_empty() {
+        return g.conn.get_geometry(id).is_ok_and(|c| c.reply().is_ok());
+    }
+    list.contains(&id)
+}
+
+/// Resolve the user's choice into something grabbable. A monitor that has gone away
+/// (an unplugged head) falls back to the primary one; a window that has gone away
+/// resolves to nothing, and the capture loop ends the share — see `share_lost`.
 pub(super) fn resolve(g: &Grabber, target: ScreenTarget) -> Option<Area> {
     let area_of = |m: &Mon| Area {
         drawable: g.root,
@@ -314,7 +332,7 @@ pub(super) fn resolve(g: &Grabber, target: ScreenTarget) -> Option<Area> {
             .find(|m| m.index == i as usize)
             .map(area_of)
             .or_else(primary),
-        ScreenTarget::Window(id) => geometry_of(g, id).or_else(primary),
+        ScreenTarget::Window(id) => geometry_of(g, id),
     }
 }
 

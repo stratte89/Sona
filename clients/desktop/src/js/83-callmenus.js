@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════════
-// Per-stream call controls: the three-dot menus on the shared screen and on the
-// peer's avatar, the volume sliders behind them, and fullscreen.
+// Per-stream call controls: the three-dot menu on every stream tile and on the peer's
+// avatar, the volume sliders behind them, and fullscreen.
 //
 // Everything here is a *listener-side* control — how loud this device plays somebody,
 // whether their share is muted for us, how big the picture is. None of it is sent, so
@@ -8,14 +8,15 @@
 // (`call::volume`); this file only draws them and pushes changes.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// Which stream a menu belongs to. `share` = the screen we are watching, `self` = our
-// own share, `voice` = the person we are talking to.
+// Which menu is open: a stream tile's key ('peer:screen', 'self:screen', …) for that
+// tile's menu, or 'voice' for the person we are talking to. `anchor` is the button it
+// hangs off, if any.
 //
-// `fullscreen` names *which* tile is expanded, not merely that one is: the peer's stage
-// and our own share preview are different elements, and the sharer's menu has to expand
-// the thing they are looking at. Fullscreening the peer's stage from the self menu put a
-// black rectangle over the app whenever the peer had no video, which is most shares.
-const volState = { open: null, fullscreen: null };
+// `fullscreen` names *which* tile is expanded (its stream key), not merely that one is:
+// several streams can be up at once, and a menu has to expand the one it was opened on.
+// Expanding the wrong thing once put a black rectangle over the app — the peer's stage,
+// fullscreened from our own share's menu while the peer had no video at all.
+const volState = { open: null, anchor: null, fullscreen: null };
 
 // ── The popover ───────────────────────────────────────────────────────────────────
 // One node, rebuilt per open. `items` is a small spec rather than markup so the three
@@ -25,12 +26,9 @@ function closeVolMenu() {
   m.hidden = true;
   m.innerHTML = '';
   volState.open = null;
-  for (const id of ['#cv-menu', '#selfscr-menu', '#call-voicemenu', '#call-barav']) {
-    const b = $(id);
-    if (b) b.setAttribute('aria-expanded', 'false');
-  }
-  $('#cv-ctls').classList.remove('open');
-  $('#selfscr-menu')?.classList.remove('open');
+  if (volState.anchor) volState.anchor.setAttribute('aria-expanded', 'false');
+  volState.anchor = null;
+  $$('#call-video .vt.menu-open').forEach((el) => el.classList.remove('menu-open'));
 }
 
 // Must match the thumb size in `.volslider input[type="range"]::-*-slider-thumb`.
@@ -53,6 +51,12 @@ function openVolMenu(x, y, kind, items, anchor, above) {
       m.appendChild(h);
     } else if (it.kind === 'sep') {
       m.appendChild(document.createElement('hr'));
+    } else if (it.kind === 'note') {
+      // A line that only says something (who can see our share in a group call).
+      const p = document.createElement('p');
+      p.className = 'volnote';
+      p.textContent = it.label;
+      m.appendChild(p);
     } else if (it.kind === 'check') {
       const b = document.createElement('button');
       b.className = 'volrow';
@@ -73,6 +77,8 @@ function openVolMenu(x, y, kind, items, anchor, above) {
     } else if (it.kind === 'slider') {
       const wrap = document.createElement('div');
       wrap.className = 'volslider' + (it.disabled ? ' off' : '');
+      // Named when a menu has two, so a switch greys out its own (`#volmenu [data-id=…]`).
+      if (it.id) wrap.dataset.id = it.id;
       wrap.innerHTML =
         `<label>${escapeHtml(it.label)}<em>${it.value}%</em></label>` +
         '<div class="volrail"><span class="volrail-fill"></span><span class="volrail-knob"></span>' +
@@ -120,11 +126,12 @@ function openVolMenu(x, y, kind, items, anchor, above) {
   const at = clampSafe(x, above ? y - r.height : y, r.width, r.height);
   m.style.left = `${at.left}px`;
   m.style.top = `${at.top}px`;
+  if (volState.anchor && volState.anchor !== anchor) volState.anchor.setAttribute('aria-expanded', 'false');
+  volState.anchor = anchor || null;
   if (anchor) anchor.setAttribute('aria-expanded', 'true');
-  // Keep the overlay buttons visible while their menu is open, or the controls fade
-  // out from under the pointer the moment it moves onto the menu.
-  $('#cv-ctls').classList.toggle('open', kind === 'share');
-  $('#selfscr-menu')?.classList.toggle('open', kind === 'self');
+  // Keep the tile's buttons visible while its menu is open, or they fade out from under
+  // the pointer the moment it moves onto the menu.
+  $$('#call-video .vt').forEach((el) => el.classList.toggle('menu-open', el.dataset.key === kind));
   const first = m.querySelector('button, input');
   if (first) setTimeout(() => first.focus(), 0);
 }
@@ -133,7 +140,7 @@ function openVolMenu(x, y, kind, items, anchor, above) {
 document.addEventListener('pointerdown', (e) => {
   if (!volState.open) return;
   if (e.target.closest('#volmenu')) return;
-  if (e.target.closest('#cv-menu, #selfscr-menu, #call-voicemenu, #call-barav')) return;
+  if (e.target.closest('.vt-menu, #call-voicemenu, #call-barav, .vt-more')) return;
   closeVolMenu();
 }, true);
 document.addEventListener('keydown', (e) => {
@@ -148,24 +155,23 @@ document.addEventListener('keydown', (e) => {
 // webview, a WebView2 one and an Android WebView, and `requestFullscreen` is refused or
 // silently ignored in enough of those that a control which sometimes does nothing would
 // be worse than one that always covers the window.
-const FULL_TARGETS = { peer: '#call-video', self: '#self-scr' };
+//
+// Any stream tile can be expanded, one at a time. Expanding one also picks it: it is the
+// stream the user asked to see, and it keeps the stage when fullscreen ends. The stage
+// itself does the expanding (86-callstage.js lays the tile over the whole window and the
+// other streams small over its corner, where they can still be picked).
 
-// `which` is 'peer', 'self', or null for "nothing expanded". Only one at a time.
-function setFullscreen(which) {
-  volState.fullscreen = which;
-  for (const [name, sel] of Object.entries(FULL_TARGETS)) {
-    $(sel).classList.toggle('full', which === name);
+// `key` is a stream tile's key, or null for "nothing expanded".
+function setFullscreen(key) {
+  volState.fullscreen = key || null;
+  if (key) {
+    stageFocus.pick = key;
+    stageResume = null; // a choice made now outranks one remembered from before a reconnect
   }
-  // The self preview's wrapper is what actually expands — see `.call-self.selffull`.
-  $('#call-self').classList.toggle('selffull', which === 'self');
-  const b = $('#cv-full');
-  const on = which === 'peer';
-  b.innerHTML = icon(on ? 'unfull' : 'full');
-  b.setAttribute('aria-label', on ? 'Exit fullscreen' : 'Fullscreen');
-  b.title = b.getAttribute('aria-label');
+  layoutStage(true);
 }
-function toggleFullscreen(which) {
-  setFullscreen(volState.fullscreen === which ? null : which);
+function toggleFullscreen(key) {
+  setFullscreen(volState.fullscreen === key ? null : key);
 }
 
 // ── Menu contents ─────────────────────────────────────────────────────────────────
@@ -196,13 +202,19 @@ async function shareMenuItems() {
       fn: (n) => invoke('call_set_share_gain', { percent: n }).catch(() => {}),
     },
     { kind: 'sep' },
-    {
-      kind: 'item',
-      label: volState.fullscreen === 'peer' ? 'Minimise' : 'Fullscreen',
-      icon: volState.fullscreen === 'peer' ? 'unfull' : 'full',
-      fn: () => toggleFullscreen('peer'),
-    },
+    fullscreenItem('peer:screen'),
   ];
+}
+
+// The same row on every stream's menu.
+function fullscreenItem(key) {
+  const on = volState.fullscreen === key;
+  return {
+    kind: 'item',
+    label: on ? 'Exit fullscreen' : 'Fullscreen',
+    icon: on ? 'unfull' : 'full',
+    fn: () => toggleFullscreen(key),
+  };
 }
 
 // Our own share: there is nothing to turn down (it is never played back to us), so the
@@ -210,12 +222,7 @@ async function shareMenuItems() {
 function selfShareMenuItems() {
   return [
     { kind: 'title', label: 'Your screen' },
-    {
-      kind: 'item',
-      label: volState.fullscreen === 'self' ? 'Minimise' : 'Fullscreen',
-      icon: volState.fullscreen === 'self' ? 'unfull' : 'full',
-      fn: () => toggleFullscreen('self'),
-    },
+    fullscreenItem('self:screen'),
     { kind: 'sep' },
     {
       kind: 'item',
@@ -224,6 +231,16 @@ function selfShareMenuItems() {
       danger: true,
       fn: () => setScreenShare(false),
     },
+  ];
+}
+
+// Our own camera: the same two things, for the camera.
+function selfCameraMenuItems() {
+  return [
+    { kind: 'title', label: 'Your camera' },
+    fullscreenItem('self:camera'),
+    { kind: 'sep' },
+    { kind: 'item', label: 'Turn camera off', icon: 'camoff', danger: true, fn: () => $('#call-cam').click() },
   ];
 }
 
@@ -260,18 +277,46 @@ async function voiceMenuItems() {
 }
 
 // ── Openers ───────────────────────────────────────────────────────────────────────
-async function openShareMenu(x, y) {
-  if (volState.open === 'share') return closeVolMenu();
-  openVolMenu(x, y, 'share', await shareMenuItems(), $('#cv-menu'));
+// What a tile's menu holds. Their camera is them, so it carries their voice level; their
+// avatar tile is nothing but them.
+async function tileMenuItems(key) {
+  // A group call's tiles: its members' shares, ours with who can see it, the group's card.
+  if (callUi.group) return groupTileMenuItems(key);
+  switch (key) {
+    case 'peer:screen': return shareMenuItems();
+    case 'self:screen': return selfShareMenuItems();
+    case 'self:camera': return selfCameraMenuItems();
+    case 'peer:camera': {
+      const items = await voiceMenuItems();
+      return items && [...items, { kind: 'sep' }, fullscreenItem(key)];
+    }
+    case 'peer:avatar': return voiceMenuItems();
+    default: return null;
+  }
 }
-function openSelfShareMenu(x, y) {
-  if (volState.open === 'self') return closeVolMenu();
-  openVolMenu(x, y, 'self', selfShareMenuItems(), $('#selfscr-menu'));
+// `opts.toggle`: a second open of the same menu closes it instead. Only the buttons ask for
+// that. Right-click and long-press always open — an Android WebView fires `contextmenu` on
+// the same long-press that `onHold` answers, and with both toggling the menu opened and
+// closed again in one gesture.
+//
+// The items take a round trip to the backend (the current levels), and the world can move
+// meanwhile: the stream stops, the call ends, the call is folded into the bubble. A menu
+// that opened anyway would sit over a dead tile, the bubble, or the chats after hang-up —
+// so whether it may open is asked again once the answer is in.
+async function openTileMenu(key, x, y, anchor, opts = {}) {
+  if (volState.open === key && opts.toggle) return closeVolMenu();
+  const items = await tileMenuItems(key);
+  if (!items) return; // group call: no single person to attach a level to
+  const t = vtiles.get(key);
+  if (callUi.mode !== 'connected' || callUi.collapsed || !t || t.el.hidden) return;
+  openVolMenu(x, y, key, items, anchor);
 }
 async function openVoiceMenu(x, y, opts = {}) {
-  if (volState.open === 'voice') return closeVolMenu();
+  if (volState.open === 'voice' && opts.toggle) return closeVolMenu();
+  const who = callUi.username;
   const items = await voiceMenuItems();
   if (!items) return; // group call: no single person to attach a level to
+  if (callUi.mode !== 'connected' || callUi.collapsed || callUi.group || callUi.username !== who) return;
   openVolMenu(x, y, 'voice', items, opts.anchor || $('#call-voicemenu'), opts.above);
 }
 
@@ -283,32 +328,20 @@ function underButton(btn) {
 }
 
 // ── Wiring ────────────────────────────────────────────────────────────────────────
-$('#cv-menu').onclick = (e) => { e.stopPropagation(); openShareMenu(...underButton(e.currentTarget)); };
-$('#cv-full').onclick = (e) => { e.stopPropagation(); toggleFullscreen('peer'); };
-$('#selfscr-menu').onclick = (e) => { e.stopPropagation(); openSelfShareMenu(...underButton(e.currentTarget)); };
-$('#call-voicemenu').onclick = (e) => { e.stopPropagation(); openVoiceMenu(...underButton(e.currentTarget)); };
+// The tiles' own buttons, right-click and long-press are wired with the rest of their
+// input in 88-calltiles.js.
+$('#call-voicemenu').onclick = (e) => {
+  e.stopPropagation();
+  openVoiceMenu(...underButton(e.currentTarget), { toggle: true });
+};
 // The bar avatar opens the same menu — anchored *above* it, since the bar is at the
 // bottom of the screen and a menu dropped below it would be clipped off.
 $('#call-barav').onclick = (e) => {
   e.stopPropagation();
   const r = e.currentTarget.getBoundingClientRect();
-  openVoiceMenu(r.left, r.top - 8, { above: true, anchor: e.currentTarget });
+  openVoiceMenu(r.left, r.top - 8, { above: true, anchor: e.currentTarget, toggle: true });
 };
 
-// Right-click anywhere on the stream you are watching. The whole picture is the target
-// — hunting for a 34-pixel button is not how anyone reaches for this.
-$('#call-video').oncontextmenu = (e) => {
-  if ($('#cv-ctls').hidden) return; // nothing being watched
-  e.preventDefault();
-  e.stopPropagation();
-  openShareMenu(e.clientX, e.clientY);
-};
-// …and on your own share tile, which gets the other menu.
-$('#self-scr').oncontextmenu = (e) => {
-  e.preventDefault();
-  e.stopPropagation();
-  openSelfShareMenu(e.clientX, e.clientY);
-};
 // The avatar is the peer, so right-clicking it is the voice menu. The name in the top
 // bar too: during a video call the avatar is hidden behind the picture, and the control
 // has to stay reachable.
@@ -322,69 +355,30 @@ for (const sel of ['#call-avatar', '#call-barav', '#call-topname', '#call-barnam
     openVoiceMenu(e.clientX, e.clientY);
   };
 }
-// Touch has no right-click: long-press opens the same menus.
-if (typeof onHold === 'function') {
-  onHold($('#call-video'), (x, y) => { if (!$('#cv-ctls').hidden) openShareMenu(x, y); });
-  onHold($('#call-avatar'), (x, y) => openVoiceMenu(x, y));
-}
-
-// ── Anchoring the controls to the picture, not the box ────────────────────────────
-// `#call-video` fills the stage; the canvas inside it is letterboxed to the stream's
-// aspect ratio, so a stream that is wider than it is tall leaves a lot of empty box
-// above it. Pinning the buttons to the box's corner put them floating in that gap,
-// nowhere near the video. Measure the tile and sit on *its* corner instead.
-//
-// Fullscreen is left to CSS: there the picture fills the window and the corner is the
-// corner.
-function positionStreamControls() {
-  const ctls = $('#cv-ctls');
-  const vid = $('#call-video');
-  if (ctls.hidden) return;
-  if (vid.classList.contains('full')) {
-    ctls.style.left = ctls.style.top = ctls.style.right = '';
-    return;
-  }
-  // The screen share is the tile these controls are about; fall back to the camera so
-  // they still land on a picture during a camera-only call.
-  const scr = $('#cv-screen');
-  const tile = !scr.hidden ? scr : $('#cv-camera');
-  if (tile.hidden) return;
-  const t = tile.getBoundingClientRect();
-  const p = vid.getBoundingClientRect();
-  if (!t.width || !t.height) return; // no frame painted yet
-  const w = ctls.offsetWidth || 74;
-  ctls.style.right = 'auto';
-  ctls.style.left = `${Math.round(t.right - p.left - w - 10)}px`;
-  ctls.style.top = `${Math.round(t.top - p.top + 10)}px`;
-}
-// The tile resizes on a window resize and whenever the stream's dimensions change.
-window.addEventListener('resize', positionStreamControls);
+// Touch has no right-click: long-press opens the same menu.
+if (typeof onHold === 'function') onHold($('#call-avatar'), (x, y) => openVoiceMenu(x, y));
 
 // ── State ─────────────────────────────────────────────────────────────────────────
-// Called from the call UI whenever the peer's tracks or the call itself change.
+// Called from the call UI whenever the streams, the layout or the call itself change.
+// (The tiles' buttons ride inside the tiles, so they need no placing of their own.)
 function syncCallMenus() {
-  // The video stage is *moved* into the corner bubble when the call is collapsed (see
-  // 81-callmini): overlay buttons and a per-stream menu make no sense at that size, and
-  // the bubble has its own controls.
-  const watching = !$('#call-video').hidden && !callUi.collapsed;
-  $('#cv-ctls').hidden = !watching;
-  positionStreamControls();
   // The voice menu needs exactly one person to point at: a group call has no avatar
   // per participant to hang it off, so it stays hidden there.
   const oneToOne = callUi.mode === 'connected' && !!callUi.username && !callUi.group;
   $('#call-voicemenu').hidden = !oneToOne;
-  // In the bar only while something is covering the idle card's avatar — otherwise the
-  // same control would be offered twice, a foot apart.
-  $('#call-barav').hidden = !(oneToOne && watching);
-  // A stream that stopped cannot stay fullscreen, and a menu about it cannot stay open.
-  if (!watching) {
-    if (volState.fullscreen === 'peer') setFullscreen(null);
-    if (volState.open === 'share') closeVolMenu();
-  }
-  // Our share stopped: its preview is gone, so it cannot stay expanded either.
-  if (!callUi.screenOn) {
-    if (volState.fullscreen === 'self') setFullscreen(null);
-    if (volState.open === 'self') closeVolMenu();
+  // In the bar only while a stream has the stage, covering the idle card's avatar —
+  // otherwise the same control would be offered twice, a foot apart.
+  const covered = !!stageFocus.key && !isCardKey(stageFocus.key) && !callUi.collapsed;
+  $('#call-barav').hidden = !(oneToOne && covered);
+  // A menu about a stream that stopped cannot stay open, and nothing stays open over the
+  // app once the call is folded into the bubble — the voice menu included, which used to
+  // be left floating over the chats. Fullscreen is the stage's to drop — see layoutStage.
+  // The "+N" chip's list goes with the chip.
+  if (volState.open) {
+    const solo = volState.open === 'voice' || volState.open === MORE_KEY;
+    const t = solo ? null : vtiles.get(volState.open);
+    const chipGone = volState.open === MORE_KEY && $('#call-more').hidden;
+    if (callUi.collapsed || chipGone || (!solo && (!t || t.el.hidden))) closeVolMenu();
   }
 }
 
@@ -393,4 +387,5 @@ function syncCallMenus() {
 function resetCallMenus() {
   closeVolMenu();
   setFullscreen(null);
+  stageResume = stageLost = null; // nothing chosen in this call carries into the next
 }

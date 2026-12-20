@@ -28,9 +28,32 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
 ) -> Result<T, String> {
     let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("{url}: HTTP {}", resp.status().as_u16()));
+        return Err(http_error(url, resp.status().as_u16()));
     }
     resp.json::<T>().await.map_err(|e| e.to_string())
+}
+
+/// A refused request, with what an operator most likely has to do about it. The two
+/// refusals a correctly running relay gives a misconfigured auditor look like outages
+/// in a journal otherwise, and a witness that cannot read the log witnesses nothing.
+pub fn http_error(url: &str, status: u16) -> String {
+    let hint = match status {
+        401 => {
+            " — the relay is private (ACCESS_MODE=token): set SONA_ACCESS_TOKEN to its \
+             access token"
+        }
+        403 => {
+            " — the relay refuses a request that carries no client address: point \
+             SONA_RELAY_URL at the relay's public URL (through its reverse proxy, which \
+             sets X-Real-IP), not at the relay's own port"
+        }
+        404 => {
+            " — if the relay is private (ACCESS_MODE=stealth answers 404 without the \
+             token): set SONA_ACCESS_TOKEN to its access token"
+        }
+        _ => "",
+    };
+    format!("{url}: HTTP {status}{hint}")
 }
 
 /// One observation cycle against a live relay. Returns the witness verdict, or a
@@ -197,7 +220,6 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use kt_log::{consistency_to_b64, KtEntry, KtLog};
-    use rand::rngs::OsRng;
 
     /// Same no-pad base64 the rest of the codebase uses on the wire.
     fn b64e(bytes: &[u8]) -> String {
@@ -206,7 +228,7 @@ mod tests {
     }
 
     fn claim(name: &str) -> KtEntry {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let vk = b64e(sk.verifying_key().as_bytes());
         KtEntry::new_claim(name.into(), "id".into(), vk, 1, |p| {
             b64e(&sk.sign(p).to_bytes())
@@ -344,5 +366,21 @@ mod tests {
         let saved = serde_json::to_string(&w).unwrap();
         let mut restored: Witness = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.observe(log.sth(2), |_| None), Outcome::Unchanged);
+    }
+}
+
+#[cfg(test)]
+mod http_error_tests {
+    use super::http_error;
+
+    #[test]
+    fn a_refusal_says_what_to_set() {
+        let url = "http://127.0.0.1:5002/v1/kt/sth";
+        assert!(http_error(url, 401).contains("SONA_ACCESS_TOKEN"));
+        assert!(http_error(url, 403).contains("SONA_RELAY_URL"));
+        assert!(http_error(url, 404).contains("SONA_ACCESS_TOKEN"));
+        assert_eq!(http_error(url, 500), format!("{url}: HTTP 500"));
+        // The plain part stays first, for anyone grepping a journal for it.
+        assert!(http_error(url, 401).starts_with(&format!("{url}: HTTP 401")));
     }
 }

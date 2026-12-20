@@ -202,6 +202,17 @@ impl RateLimiter {
         true
     }
 
+    /// [`check`](Self::check), saying on a refusal how many seconds remain until `key`'s
+    /// window rolls over — the `Retry-After` a refused client is given. A fixed window:
+    /// never more than the window itself, and at least 1.
+    pub fn admit(&mut self, key: &str, now: u64) -> Result<(), u64> {
+        if self.check(key, now) {
+            return Ok(());
+        }
+        let start = self.buckets.get(key).map_or(now, |(start, _)| *start);
+        Err(window_left(start, self.window_secs, now))
+    }
+
     /// Evict buckets whose window has already elapsed (their count would reset on next
     /// use). Called opportunistically and by the relay's periodic reaper.
     pub fn sweep(&mut self, now: u64) {
@@ -209,6 +220,15 @@ impl RateLimiter {
         self.buckets
             .retain(|_, (start, _)| now.saturating_sub(*start) < window);
     }
+}
+
+/// Seconds left in a fixed window that started at `start` — at least 1, so a client told
+/// to wait never retries inside the same second the window is still closed in.
+fn window_left(start: u64, window_secs: u64, now: u64) -> u64 {
+    start
+        .saturating_add(window_secs)
+        .saturating_sub(now)
+        .clamp(1, window_secs.max(1))
 }
 
 /// A fixed-window **byte** budget per client, for the blob/sync surfaces where the
@@ -246,6 +266,16 @@ impl ByteBudget {
             }
             _ => false,
         }
+    }
+
+    /// [`charge`](Self::charge), saying on a refusal how many seconds remain until `key`'s
+    /// window rolls over (see [`RateLimiter::admit`]).
+    pub fn admit(&mut self, key: &str, bytes: u64, now: u64) -> Result<(), u64> {
+        if self.charge(key, bytes, now) {
+            return Ok(());
+        }
+        let start = self.buckets.get(key).map_or(now, |(start, _)| *start);
+        Err(window_left(start, self.window_secs, now))
     }
 
     /// Evict buckets whose window has elapsed. Called by the relay's periodic reaper.
@@ -412,6 +442,23 @@ mod tests {
         assert_eq!(bb.buckets.len(), 1);
         bb.sweep(120);
         assert!(bb.buckets.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_says_when_the_window_opens_again() {
+        let mut rl = RateLimiter::new(2, 60);
+        assert_eq!(rl.admit("k", 1000), Ok(()));
+        assert_eq!(rl.admit("k", 1010), Ok(()));
+        // The window opened at 1000: 50 s of it are left at 1010, 1 at 1059.
+        assert_eq!(rl.admit("k", 1010), Err(50));
+        assert_eq!(rl.admit("k", 1059), Err(1));
+        // Waiting that long is enough.
+        assert_eq!(rl.admit("k", 1060), Ok(()));
+
+        let mut bb = ByteBudget::new(100, 60);
+        assert_eq!(bb.admit("k", 100, 500), Ok(()));
+        assert_eq!(bb.admit("k", 1, 530), Err(30));
+        assert_eq!(bb.admit("k", 1, 560), Ok(()));
     }
 
     #[test]

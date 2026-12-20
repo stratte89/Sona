@@ -197,6 +197,25 @@ can never lie:
 - **Client keepalive pings** every 55 s of send-idle (NAT-proven interval).
 - **Reconnect**: exponential backoff 1→60 s with ±30 % jitter; reset to immediate on
   network change and unlock.
+- **While a dropped call is being resumed** (until it is back or its window closes) the
+  socket is *urgent*: it pings after 2 s with nothing sent or received and is given up
+  after 8 s with nothing received, and a failed reconnect is retried every 2 s at most —
+  the resume offer arrives on it, and after an outage a TCP connection that never said
+  it died can sit on what was queued for half a minute. Urgency ends with the resume, by
+  whatever path it ends (voice back, hang-up, terminal, window, lock). Opening the socket
+  takes the session lock for the signature only, never across the network — on a network
+  that drops everything a connect could hang for minutes, holding every call button with
+  it. Each half (the challenge, the upgrade) is bounded at 10 s (30 s through a proxy)
+  while a resume is pending, and otherwise at 130 s: 0.1.68 bounded neither, so a connect
+  ran until the system gave up on it (about 127 s on Linux and Android), which a link that
+  loses most connects (2G, EDGE) needs; a resume beginning cuts a slow open short. So
+  does the platform saying the network changed. And while an ordinary open has not had its
+  challenge answered, it asks again alongside every 15 s (three at most at once), the
+  first answer taken: an open begun while the network was gone otherwise waited out its
+  130 s after the network came back, and nothing could ring the device meanwhile.
+- Time the loop spends away from the socket (handling a frame — joining a resumed call's
+  room can take tens of seconds) does not count as silence, and frames that have arrived
+  are read before any watchdog is believed.
 - **Boot receiver**: mode C/CP + `isUserUnlocked` → `startForegroundService`
   (`specialUse` FGS type — not boot-restricted, no `dataSync` 6 h cap).
 - `onTaskRemoved` is a no-op; Doze-exemption status is surfaced live in the health

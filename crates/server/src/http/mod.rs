@@ -41,6 +41,8 @@ mod keys;
 mod kt;
 mod msg;
 mod push;
+#[cfg(test)]
+mod queue_tests;
 mod sync;
 mod ws;
 pub use account::{ChallengeQuery, RegisterRequest};
@@ -119,6 +121,9 @@ pub fn app(state: AppState) -> Router {
             state.clone(),
             crate::access::gate,
         ))
+        // Request timing (`REQ_LOG=1`, off by default): outside the gate so its time
+        // counts too; a single flag read per request when off.
+        .layer(axum::middleware::from_fn(crate::reqlog::layer))
         .with_state(state)
 }
 
@@ -144,8 +149,26 @@ fn client_key(headers: &HeaderMap, state: &AppState) -> Option<String> {
     }
 }
 
+/// A request refused by a per-client budget: `429` with `Retry-After` — the seconds until
+/// the budget's window opens again. A client may come back then; clients that ignore the
+/// header lose nothing they had before.
+pub(crate) fn rate_limited(retry_after_secs: u64) -> Response {
+    too_many(retry_after_secs, "rate limited")
+}
+
+/// [`rate_limited`] with the refusal's own reason.
+pub(crate) fn too_many(retry_after_secs: u64, reason: &'static str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.max(1).to_string())],
+        reason,
+    )
+        .into_response()
+}
+
 /// Meter a read endpoint per client: fail-closed on an untrusted address, then charge
-/// `bucket` on the 60/min limiter. `None` = admitted.
+/// `bucket` on the KT-read limiter ([`crate::state::KT_READS_PER_MINUTE`]). `None` =
+/// admitted.
 ///
 /// Applied to the KT/directory reads that were unmetered (SP-19), which is also the
 /// enumeration surface for the fact that a mailbox hash is a reversible SHA-256 of a
@@ -155,15 +178,17 @@ fn client_key(headers: &HeaderMap, state: &AppState) -> Option<String> {
 /// They are also Merkle-proof constructions performed **inside the global state mutex**,
 /// so an unmetered loop keeps that lock hot and degrades all traffic.
 ///
-/// 60/min per client is far above any legitimate cadence — the auditor and roster
-/// refresh poll on the order of minutes — so this bounds a walk without touching them.
+/// The auditor and the roster refresh poll on the order of minutes, but a client sending a
+/// message re-reads the binding and roster of both accounts (0.1.71 for every message;
+/// 0.1.72 reuses a resolve for 10 s), so the budget is sized from chatting, not
+/// from them — see the constant.
 fn metered(headers: &HeaderMap, state: &AppState, bucket: &str) -> Option<Response> {
     let Some(key) = client_key(headers, state) else {
         return Some((StatusCode::FORBIDDEN, "no trusted client address").into_response());
     };
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.rate.check(&format!("{bucket}:{key}"), now()) {
-        return Some((StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response());
+    let mut inner = state.lock_inner();
+    if let Err(wait) = inner.kt_read_rate.admit(&format!("{bucket}:{key}"), now()) {
+        return Some(rate_limited(wait));
     }
     None
 }

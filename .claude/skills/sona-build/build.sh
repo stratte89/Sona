@@ -38,10 +38,15 @@ log() { printf '\033[1;36m==>\033[0m %s\n' "$*" >&2; }
 die() { echo "error: $*" >&2; exit 1; }
 
 # ---- resolve a JDK 17 or 21 (NOT 25) -------------------------------------------------
+# Also looks where IDEs and SDKMAN put them (~/.jdks, ~/.sdkman): a machine set up for
+# Android Studio / IntelliJ has a 21 there and nothing under /usr/lib/jvm, and SDKMAN's
+# `current` may well be 25 — which is why $JAVA_HOME is never trusted here.
 pick_jdk() {
   for c in \
     "$HOME"/jdk/java-21-* "$HOME"/jdk/jdk-21* /usr/lib/jvm/java-21-* \
-    "$HOME"/jdk/jdk-17* /usr/lib/jvm/java-17-* ; do
+    "$HOME"/.jdks/*-21* "$HOME"/.sdkman/candidates/java/21* \
+    "$HOME"/jdk/jdk-17* /usr/lib/jvm/java-17-* \
+    "$HOME"/.jdks/*-17* "$HOME"/.sdkman/candidates/java/17* ; do
     [ -x "$c/bin/javac" ] && { echo "$c"; return; }
   done
   return 1
@@ -62,6 +67,39 @@ pick_ndk() {
   [ -n "${ANDROID_NDK_ROOT:-}" ] && { echo "$ANDROID_NDK_ROOT"; return; }
   [ -n "${NDK_HOME:-}" ] && { echo "$NDK_HOME"; return; }
   ls -d "${ANDROID_HOME:-$HOME/Android/Sdk}"/ndk/* 2>/dev/null | sort -V | tail -1
+}
+
+# ---- Linux system headers the desktop build links against (no root) -------------------
+# cpal's ALSA host needs libasound's headers and pkg-config file, which live in
+# libasound2-dev — not in the runtime library every desktop already has. On a machine
+# without it the build dies in alsa-sys' build script ("The system library `alsa`
+# required by crate `alsa-sys` was not found"), which is exactly what a fresh Mint
+# install did, 2026-11. There is no sudo here, so do what the NSIS step does: download
+# the package, unpack it under the user's home, and point pkg-config at it. Two fix-ups
+# make that usable from somewhere other than /usr: the .pc file's prefix, and the
+# unversioned libasound.so link (relative to /usr/lib in the package, so it is re-aimed
+# at the system's runtime library, which is what the binary loads anyway).
+SYSDEV="$HOME/.local/opt/sysdev"
+ensure_linux_prereqs() {
+  pkg-config --exists alsa 2>/dev/null && return 0
+  local multiarch; multiarch="$(gcc -dumpmachine 2>/dev/null || echo x86_64-linux-gnu)"
+  if [ ! -f "$SYSDEV/pkgconfig/alsa.pc" ]; then
+    log "libasound2-dev is not installed — unpacking it into $SYSDEV (no root)"
+    [ -e "/usr/lib/$multiarch/libasound.so.2" ] \
+      || die "libasound.so.2 not found — install the ALSA runtime library first"
+    local tmp; tmp="$(mktemp -d)"
+    ( cd "$tmp" && apt-get download libasound2-dev >/dev/null \
+      && mkdir -p "$SYSDEV/root" "$SYSDEV/pkgconfig" \
+      && for d in ./*.deb; do dpkg-deb -x "$d" "$SYSDEV/root"; done ) \
+      || die "could not fetch libasound2-dev (apt-get download)"
+    rm -rf "$tmp"
+    ln -sfn "/usr/lib/$multiarch/libasound.so.2" "$SYSDEV/root/usr/lib/$multiarch/libasound.so"
+    sed "s|^prefix=/usr|prefix=$SYSDEV/root/usr|; s|^exec_prefix=/usr|exec_prefix=$SYSDEV/root/usr|" \
+      "$SYSDEV/root/usr/lib/$multiarch/pkgconfig/alsa.pc" > "$SYSDEV/pkgconfig/alsa.pc"
+  fi
+  export PKG_CONFIG_PATH="$SYSDEV/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  pkg-config --exists alsa || die "ALSA headers still not visible to pkg-config ($SYSDEV)"
+  log "using ALSA headers unpacked in $SYSDEV"
 }
 
 # ---- version bump: every build run gets a fresh, strictly increasing patch number ----
@@ -128,9 +166,18 @@ ensure_exe_prereqs() {
     rustup target add x86_64-pc-windows-msvc
   }
   command -v cargo-xwin >/dev/null || { log "installing cargo-xwin"; cargo install cargo-xwin; }
+  # pip where there is one; `uv` otherwise (a box with no python3-pip still tends to
+  # have it, and both drop the same self-contained binary in ~/.local/bin).
   [ -x "$HOME/.local/bin/ninja" ] || command -v ninja >/dev/null || {
-    log "installing ninja (pip --user)"
-    pip install --user --break-system-packages ninja
+    if command -v pip >/dev/null; then
+      log "installing ninja (pip --user)"
+      pip install --user --break-system-packages ninja
+    elif command -v uv >/dev/null; then
+      log "installing ninja (uv tool)"
+      uv tool install ninja
+    else
+      die "ninja missing and neither pip nor uv is available to install it"
+    fi
   }
 
   # NDK LLVM → clang-cl / lld-link / llvm-lib / llvm-rc
@@ -143,6 +190,12 @@ ensure_exe_prereqs() {
   ln -sf "$ndkbin/lld-link" "$XWIN_TOOLS/lld-link"
   ln -sf "$ndkbin/llvm-lib" "$XWIN_TOOLS/llvm-lib"
   ln -sf "$ndkbin/llvm-rc"  "$XWIN_TOOLS/llvm-rc"
+  # cc-rs archives some C crates for this target with llvm-ar rather than llvm-lib
+  # (ring: 'failed to find tool "llvm-ar"'). A box with a system LLVM has it on PATH
+  # already; one with only a versioned llvm-NN package does not. The NDK ships it.
+  for tool in llvm-ar llvm-ranlib llvm-nm llvm-dlltool llvm-objcopy; do
+    [ -x "$ndkbin/$tool" ] && ln -sf "$ndkbin/$tool" "$XWIN_TOOLS/$tool"
+  done
 
   # NSIS without root: extract the Ubuntu debs into ~/.local/opt/nsis
   if [ ! -x "$NSIS_PREFIX/usr/bin/makensis" ]; then
@@ -218,7 +271,7 @@ build_deb() {
   if [ -n "${SONA_UPDATE_BASE:-}" ] && [ -n "${SONA_APT_KEYRING:-}" ] && [ -f "${SONA_APT_KEYRING:-}" ]; then
     local enroll="$DESKTOP/src-tauri/target/apt-enroll"
     mkdir -p "$enroll"
-    printf 'deb [signed-by=/usr/share/keyrings/sona-archive.gpg] %s/apt stable main\n' \
+    printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/sona-archive.gpg] %s/apt stable main\n' \
       "${SONA_UPDATE_BASE%/}" > "$enroll/sona.list"
     cp "$SONA_APT_KEYRING" "$enroll/sona-archive.gpg"
     cat > "$lconf" <<EOF
@@ -243,6 +296,7 @@ EOF
   # broken ~/.local/bin pip shim (missing module) — point $CMAKE at the same working
   # bundled binary the apk build uses, or the deb dies before it starts.
   local CMAKE_BIN; CMAKE_BIN="$(pick_cmake)" || die "no usable cmake found"
+  ensure_linux_prereqs
   local stamp; stamp="$(mktemp)"
   ( cd "$DESKTOP" && CMAKE="$CMAKE_BIN" cargo tauri build --bundles deb ) || die ".deb build failed"
   local deb
@@ -251,6 +305,39 @@ EOF
   echo "$deb"
 }
 
+# Refuse an APK whose native libraries cannot be loaded on a 16 KB-page device.
+# Android 15+ devices may run with 16 KB pages; a .so with 4 KB-aligned LOAD segments
+# fails to map there and the app dies at startup. build.rs asks the linker for 16 KB,
+# but the alignment used to depend silently on the NDK (r28+ default 16 KB, r27 4 KB) —
+# 0.1.62 was first built on an r27 box and came out 4 KB where 0.1.61 had been 16 KB,
+# and only a size comparison of the two APKs gave it away. So it is checked, on the
+# artifact that ships.
+check_16k_pages() { # check_16k_pages <apk> <ndk>
+  local apk="$1" ndk="$2" readelf tmp lib bad=0
+  readelf="$(ls "$ndk"/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | head -1)"
+  [ -x "$readelf" ] || { log "WARNING: no llvm-readelf in the NDK — 16 KB alignment NOT checked"; return 0; }
+  tmp="$(mktemp -d)"
+  unzip -q -o "$apk" 'lib/*' -d "$tmp" || die "cannot unpack $apk to check its libraries"
+  local align
+  while IFS= read -r lib; do
+    # The last column of each LOAD line is the segment's alignment, in hex. Compared in
+    # the shell: `strtonum` is gawk-only and this box's awk is mawk.
+    while IFS= read -r align; do
+      if [ "$(( align ))" -lt 16384 ]; then
+        log "NOT 16 KB aligned ($align): ${lib#"$tmp"/}"
+        bad=1
+        break
+      fi
+    done < <("$readelf" -lW "$lib" | awk '$1=="LOAD"{print $NF}')
+  done < <(find "$tmp/lib" -name '*.so')
+  rm -rf "$tmp"
+  [ "$bad" -eq 0 ] || die "the APK has native libraries a 16 KB-page device cannot load"
+  log "native libraries are 16 KB aligned"
+}
+
+# Like build_deb/build_exe this runs inside $(…): its stdout IS its return value (the
+# artifact path), so every tool it runs is sent to stderr. They used not to be, and the
+# closing summary printed the hardening script's chatter where the APK path belonged.
 build_apk() {
   local JDK CMAKE_BIN NDK
   JDK="$(pick_jdk)"   || die "no JDK 17/21 found (JDK 25 breaks Gradle/AGP)"
@@ -264,6 +351,11 @@ build_apk() {
   export PATH="$JDK/bin:$PATH"
   export CMAKE="$CMAKE_BIN"
   export ANDROID_NDK_ROOT="$NDK" ANDROID_NDK="$NDK"
+  # The tauri CLI wants these two by name and does not guess them; a shell that never
+  # had them exported (nothing in ~/.bashrc on a machine set up through Android Studio)
+  # fails `android init` before anything is built.
+  export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+  export NDK_HOME="${NDK_HOME:-$NDK}"
 
   # FCM identifiers (public, but kept out of the repo for reproducible builds).
   # Without them the APK builds fine — push modes P/C+P are simply unavailable.
@@ -279,7 +371,7 @@ build_apk() {
   # first when absent. (Signing still needs gen/android/keystore.properties per machine.)
   if [ ! -d "$DESKTOP/src-tauri/gen/android/app" ]; then
     log "generating Android project (cargo tauri android init)"
-    ( cd "$DESKTOP" && cargo tauri android init )
+    ( cd "$DESKTOP" && cargo tauri android init ) 1>&2
   fi
 
   # `android init` ships STOCK Tauri launcher icons; stamp the Sona icon into the fresh
@@ -290,11 +382,11 @@ build_apk() {
   git -C "$REPO" checkout -- clients/desktop/src-tauri/icons 2>/dev/null || true
 
   log "applying Android hardening"
-  ( cd "$DESKTOP" && bash scripts/harden-android.sh )
+  ( cd "$DESKTOP" && bash scripts/harden-android.sh ) 1>&2
   # Pin the cleartext placeholder to literal false (generated manifest; regenerated on init).
   local manifest="$DESKTOP/src-tauri/gen/android/app/src/main/AndroidManifest.xml"
   [ -f "$manifest" ] && sed -i 's/android:usesCleartextTraffic="${usesCleartextTraffic}"/android:usesCleartextTraffic="false"/' "$manifest" || true
-  ( cd "$DESKTOP" && bash scripts/harden-android.sh --check ) || die "hardening check failed"
+  ( cd "$DESKTOP" && bash scripts/harden-android.sh --check ) 1>&2 || die "hardening check failed"
 
   # Restore the release signing config from its DURABLE home (kept with the other release
   # keys outside the repo — the gen/ copy is regenerated on every init and was lost when
@@ -314,9 +406,10 @@ build_apk() {
 
   log "building arm64 .apk"
   local stamp; stamp="$(mktemp)"
-  ( cd "$DESKTOP" && cargo tauri android build --target aarch64 --apk ) || die ".apk build failed"
+  ( cd "$DESKTOP" && cargo tauri android build --target aarch64 --apk ) 1>&2 || die ".apk build failed"
   local apk
   apk="$(pick_fresh "$stamp" ".apk" "$DESKTOP"/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk)"
+  check_16k_pages "$apk" "$NDK"
   cp "$apk" "$DEST/Sona-${VERSION}-arm64.apk"
   echo "$apk"
 }

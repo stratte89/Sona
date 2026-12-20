@@ -19,6 +19,17 @@
 #                                            # version in tauri.conf.json
 #   ./deploy/publish-updates.sh --init       # first-time: generate keys, print .env.update
 #   ./deploy/publish-updates.sh --no-upload  # build the tree locally, skip rsync + gh
+#   ./deploy/publish-updates.sh --mirror-only  # GitHub release ONLY — see below
+#
+# --mirror-only is for a machine that can build and sign artifacts (it holds the
+# minisign key) but cannot publish the channel: no SSH to the VPS, or no apt archive key
+# — that key never leaves the machine it was generated on, so a second build machine
+# does not have it. It signs the exe/apk/manifest and uploads them, with the deb, to the
+# GitHub release, and touches nothing else. The in-app update channel is NOT moved: the
+# VPS manifest and the apt repository still name the previous version, so nobody is
+# offered this build — it is there to be downloaded and installed by hand until a full
+# publish follows from a machine that has both keys. Its manifest carries no `linux-deb`
+# entry, because the apt repository it would point at does not hold this version.
 #
 # Config (env or deploy/.env.publish, gitignored):
 #   SONA_UPDATE_BASE   channel base URL, e.g. https://relay.example.org
@@ -45,6 +56,9 @@ die() { echo "error: $*" >&2; exit 1; }
 
 command -v rsign >/dev/null || die "rsign not found — cargo install rsign2"
 command -v gpg   >/dev/null || die "gpg not found"
+
+MIRROR_ONLY=0
+[[ "${1:-}" == "--mirror-only" ]] && MIRROR_ONLY=1
 
 GPG_UID="Sona apt archive"
 
@@ -79,7 +93,12 @@ fi
 
 [ -n "${SONA_UPDATE_BASE:-}" ] || die "SONA_UPDATE_BASE not set (deploy/.env.publish; run --init first)"
 [ -f "$KEYDIR/minisign.key" ] || die "no minisign key — run: $0 --init"
-gpg --list-secret-keys "$GPG_UID" >/dev/null 2>&1 || die "no apt GPG key — run: $0 --init"
+if [ "$MIRROR_ONLY" = 0 ]; then
+  # NOT `--init` on a second machine: that would mint a *new* archive key, and every
+  # installed deb pins the old one — apt would refuse the repository from then on.
+  gpg --list-secret-keys "$GPG_UID" >/dev/null 2>&1 \
+    || die "no apt GPG key on this machine — publish from the one that has it, or use --mirror-only (first-ever setup: $0 --init)"
+fi
 
 VERSION="$(grep -oE '"version": *"[0-9]+\.[0-9]+\.[0-9]+"' "$DESKTOP/src-tauri/tauri.conf.json" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
 [ -n "$VERSION" ] || die "cannot read version from tauri.conf.json"
@@ -112,7 +131,9 @@ sign() {
 rm -rf "$OUT"; mkdir -p "$OUT/updates"
 
 # ------------------------------------------------------------------- apt repo tree
-if [ -n "$DEB" ]; then
+# The apt channel is published only together with the VPS (see --mirror-only above).
+APT_DEB="$DEB"; [ "$MIRROR_ONLY" = 1 ] && APT_DEB=""
+if [ -n "$APT_DEB" ]; then
   log "assembling apt repo"
   mkdir -p "$OUT/apt/pool/main/s/sona" "$OUT/apt/dists/stable/main/binary-amd64"
   cp "$DEB" "$OUT/apt/pool/main/s/sona/"
@@ -159,8 +180,10 @@ def entry(path, url):
         "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
         "minisig": pathlib.Path(str(p) + ".minisig").read_text(),
     }
-if "$DEB":
-    # Linux applies through apt (its own GPG chain); url is informational.
+if "$APT_DEB":
+    # Linux applies through apt (its own GPG chain); url is informational. Listed only
+    # when the apt repository is published in this same run: clients treat a platform's
+    # presence here as "this release exists for you".
     plat["linux-deb"] = {"url": "$BASE/apt"}
 if "$EXE_NAME":
     plat["windows-x86_64"] = entry("$OUT/updates/$EXE_NAME", "$BASE/updates/$EXE_NAME")
@@ -176,6 +199,9 @@ if [[ "${1:-}" == "--no-upload" ]]; then
 fi
 
 # ------------------------------------------------------------------------ upload
+if [ "$MIRROR_ONLY" = 1 ]; then
+  log "--mirror-only: NOT touching the VPS — the update channel still serves the previous version"
+else
 [ -n "${SONA_SSH_HOST:-}" ] || die "SONA_SSH_HOST not set (deploy/.env.publish)"
 log "uploading to $SONA_SSH_HOST:$WWW_DIR (artifacts first, signed indexes last)"
 ssh "$SONA_SSH_HOST" "mkdir -p '$WWW_DIR/apt' '$WWW_DIR/updates'"
@@ -208,9 +234,10 @@ for f in updates/*.minisig; do
   [ -e "${f%.minisig}" ] || rm -f "$f"
 done
 PRUNE
+fi # MIRROR_ONLY
 
 # ------------------------------------------------------------------ GitHub mirror
-if [[ "${SONA_GH_MIRROR:-0}" == "1" ]]; then
+if [[ "${SONA_GH_MIRROR:-0}" == "1" || "$MIRROR_ONLY" == 1 ]]; then
   log "mirroring to GitHub release v$VERSION"
   GH=(gh); [ -n "${SONA_GH_REPO:-}" ] && GH=(gh -R "$SONA_GH_REPO")
   ( cd "$REPO" && {
@@ -224,4 +251,8 @@ if [[ "${SONA_GH_MIRROR:-0}" == "1" ]]; then
   } )
 fi
 
-log "publish complete: v$VERSION"
+if [ "$MIRROR_ONLY" = 1 ]; then
+  log "mirror-only publish complete: v$VERSION is on GitHub; the update channel is unchanged"
+else
+  log "publish complete: v$VERSION"
+fi

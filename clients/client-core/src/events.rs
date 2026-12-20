@@ -95,6 +95,9 @@ pub enum InboundEvent {
         reply: Option<ReplyRef>,
         /// Forwarded from another conversation ("Forwarded" tag).
         forwarded: bool,
+        /// From our own other device only: the message this one followed there (see
+        /// `ChatPayload::SelfText::after`). `None` from anyone else and from older senders.
+        after: Option<String>,
     },
     /// A member edited one of their earlier group messages.
     GroupMessageEdited {
@@ -132,6 +135,9 @@ pub enum InboundEvent {
         expire_secs: Option<u64>,
         /// Forwarded from another conversation ("Forwarded" tag).
         forwarded: bool,
+        /// From our own other device only: the message this one followed there (see
+        /// `ChatPayload::SelfText::after`). `None` from anyone else and from older senders.
+        after: Option<String>,
     },
     /// A member changed the group's disappearing-messages timer. `None` = off.
     GroupTimerUpdate {
@@ -241,6 +247,10 @@ pub enum InboundEvent {
         coordinator_device_id: String,
         coordinator_reply_to_mailbox: String,
         resume: bool,
+        /// The sending device's caps for this call (`gshare1`, see
+        /// [`crate::groupshare`]); empty from a device that advertises none, which
+        /// includes every v0.1.68 client.
+        caps: Vec<String>,
     },
     /// One device claims its account's group-call answer.
     GroupCallAnswerClaimedV2 {
@@ -290,6 +300,9 @@ pub enum InboundEvent {
         expire_secs: Option<u64>,
         /// Forwarded from another conversation (mirrored tag).
         forwarded: bool,
+        /// The message this one followed on the device that sent it (`None` from an
+        /// older device).
+        after: Option<String>,
     },
     /// One of our own devices sent an attachment (self-sync).
     SelfSentFile {
@@ -302,6 +315,9 @@ pub enum InboundEvent {
         expire_secs: Option<u64>,
         /// Forwarded from another conversation (mirrored tag).
         forwarded: bool,
+        /// The message this one followed on the device that sent it (`None` from an
+        /// older device).
+        after: Option<String>,
     },
     /// One of our own devices marked a conversation read (self-sync).
     SelfReadSeen {

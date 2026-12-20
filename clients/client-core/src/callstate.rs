@@ -15,9 +15,21 @@ pub const CALL_RING_TIMEOUT_SECS: u64 = 45;
 /// Call signaling stays queued slightly longer than the visible ring so terminal
 /// controls can catch a device waking at the edge of the ring window.
 pub const CALL_SIGNAL_TTL_SECS: u64 = 60;
-/// Sender/recipient wall clocks may differ by a few seconds. A deadline beyond the
-/// signal TTL plus this allowance is malformed and must not create a longer ring.
-pub const CALL_CLOCK_SKEW_SECS: u64 = 5;
+/// How far a deadline stamped by another device may sit from where this device's clock
+/// says it should, before it is refused as malformed.
+///
+/// Deadlines cross the wire in the relay's time ([`crate::relayclock`]), so what is left
+/// to tolerate is no longer the difference between two wall clocks but the error in two
+/// *measurements* of the relay's clock: a whole-second timestamp read over a round trip
+/// that is not symmetric, at each end. That is a couple of seconds on an ordinary link
+/// and several over Tor.
+///
+/// It was 5, when it had to cover the raw difference between two devices' clocks — which
+/// it did not: one desktop a few seconds slow could neither be rung nor have its own call
+/// answered. 15 leaves room for the measurement, and for a device that has no reading of
+/// the relay's clock at all and is still comparing raw wall clocks. It is also the most a
+/// sender can stretch a ring by, which at fifteen seconds is not worth defending.
+pub const CALL_CLOCK_SKEW_SECS: u64 = 15;
 /// Correctness tombstones must outlive every valid queued offer even when the user
 /// chooses immediate historical cleanup.
 pub const MIN_TOMBSTONE_SECS: u64 = CALL_SIGNAL_TTL_SECS + CALL_CLOCK_SKEW_SECS;
@@ -561,15 +573,22 @@ mod tests {
         assert!(valid_call_id(&id(1)));
         assert!(!valid_call_id(&id(0xab).to_uppercase()));
         assert!(!valid_call_id("short"));
-        assert!(valid_offer_deadline(100, 145));
-        assert!(valid_offer_deadline(100, 150));
-        assert!(!valid_offer_deadline(100, 151));
+        // Stated against the constants, so the boundaries stay exact whatever the
+        // allowance is set to.
+        let (ring, ttl, skew) = (
+            CALL_RING_TIMEOUT_SECS,
+            CALL_SIGNAL_TTL_SECS,
+            CALL_CLOCK_SKEW_SECS,
+        );
+        assert!(valid_offer_deadline(100, 100 + ring));
+        assert!(valid_offer_deadline(100, 100 + ring + skew));
+        assert!(!valid_offer_deadline(100, 100 + ring + skew + 1));
         assert!(!valid_offer_deadline(100, 100));
-        assert!(valid_signal_deadline(100, 160));
-        assert!(valid_signal_deadline(100, 165));
-        assert!(!valid_signal_deadline(100, 166));
-        assert!(valid_control_expiry(160, 100));
-        assert!(!valid_control_expiry(200, 100));
+        assert!(valid_signal_deadline(100, 100 + ttl));
+        assert!(valid_signal_deadline(100, 100 + ttl + skew));
+        assert!(!valid_signal_deadline(100, 100 + ttl + skew + 1));
+        assert!(valid_control_expiry(100 + ttl, 100));
+        assert!(!valid_control_expiry(100 + ttl + skew + 1, 100));
         assert!(valid_device_id("0"));
         assert!(valid_device_id(&id(9)));
         assert!(!valid_device_id("desktop"));

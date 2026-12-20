@@ -66,7 +66,7 @@ async fn two_members_pair_and_frames_flow_both_ways() {
     let joined = next_text(&mut a).await;
     assert!(joined.contains(r#""peers":1"#));
     // The relay advertises its media level so clients know video-size frames are OK.
-    assert!(joined.contains(r#""media":2"#));
+    assert!(joined.contains(r#""media":3"#));
 
     let mut b = join(&base, CALL_ID).await;
     assert!(next_text(&mut b).await.contains(r#""peers":2"#));

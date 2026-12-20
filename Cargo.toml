@@ -33,12 +33,12 @@ hex = "0.4"
 base64 = "0.22"
 # Audited (Least Authority, 2022) pure-Rust Olm Double Ratchet — our E2EE engine.
 # Same guarantees as the Signal ratchet: forward secrecy + post-compromise security.
-vodozemac = "0.10"
+vodozemac = "0.11.2"
 # RFC 6962 append-only Merkle log (inclusion + consistency proofs) — the verifiable
 # substrate for Key Transparency. We do NOT hand-roll consistency-proof verification.
 ct-merkle = { version = "0.3", features = ["serde"] }
 # Standard, vetted Ed25519 — signs Key Transparency tree heads (server) and entries.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 
 [profile.release]
 # Security-relevant: keep overflow checks on even in release. A silent wrap in

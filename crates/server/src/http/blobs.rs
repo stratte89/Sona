@@ -94,36 +94,40 @@ pub(crate) async fn upload_blob(
     // attachments — see the Config field docs for why chat state can't drive it.
     let expires = Some(t + state.config.blob_ttl_secs);
 
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.rate.check(&key, t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
-    }
-    // Request counts alone don't bound disk growth (60/min × 10 MiB is a multi-GiB/hour
-    // fill) — the byte budget does.
-    if !inner.upload_bytes.charge(&key, body.len() as u64, t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "upload byte budget exceeded").into_response();
-    }
-    if storage_full(&inner, &state.config, body.len()) {
-        return (StatusCode::INSUFFICIENT_STORAGE, "relay storage full").into_response();
-    }
-    // Near the ceiling the remaining pool is rationed per client (SP-11) so one actor
-    // cannot claim the tail and wedge attachments + device linking for everyone.
-    if storage_rationed(&mut inner, &state.config, &key, body.len(), t) {
-        return (
-            StatusCode::INSUFFICIENT_STORAGE,
-            "relay storage nearly full — per-client reserve exceeded",
-        )
-            .into_response();
-    }
-    match &inner.db {
-        Some(db) => {
-            if db.insert_blob(&id, &body, expires).is_err() {
-                return (StatusCode::INTERNAL_SERVER_ERROR, "store failed").into_response();
+    let committed = {
+        let mut inner = state.lock_inner();
+        if let Err(wait) = inner.rate.admit(&key, t) {
+            return rate_limited(wait);
+        }
+        // Request counts alone don't bound disk growth (60/min × 10 MiB is a multi-GiB/hour
+        // fill) — the byte budget does.
+        if !inner.upload_bytes.charge(&key, body.len() as u64, t) {
+            return (StatusCode::TOO_MANY_REQUESTS, "upload byte budget exceeded").into_response();
+        }
+        if storage_full(&inner, &state.config, body.len()) {
+            return (StatusCode::INSUFFICIENT_STORAGE, "relay storage full").into_response();
+        }
+        // Near the ceiling the remaining pool is rationed per client (SP-11) so one actor
+        // cannot claim the tail and wedge attachments + device linking for everyone.
+        if storage_rationed(&mut inner, &state.config, &key, body.len(), t) {
+            return (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "relay storage nearly full — per-client reserve exceeded",
+            )
+                .into_response();
+        }
+        // Written by the queue's writer, its commit waited for after the lock is released:
+        // one upload's disk sync does not hold every other request.
+        match &inner.db {
+            Some(db) => db.submit_blob(id.clone(), Vec::from(body), expires),
+            None => {
+                inner.blobs.insert(id.clone(), (body.to_vec(), expires));
+                crate::db::queue::Committed::done()
             }
         }
-        None => {
-            inner.blobs.insert(id.clone(), (body.to_vec(), expires));
-        }
+    };
+    if committed.wait().await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "store failed").into_response();
     }
     (StatusCode::OK, Json(BlobUploadResponse { blob_id: id })).into_response()
 }
@@ -140,9 +144,9 @@ pub(crate) async fn download_blob(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let t = now();
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.rate.check(&format!("dl:{key}"), t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    let mut inner = state.lock_inner();
+    if let Err(wait) = inner.rate.admit(&format!("dl:{key}"), t) {
+        return rate_limited(wait);
     }
     let data = match &inner.db {
         Some(db) => db.get_blob(&id, t).ok().flatten(),

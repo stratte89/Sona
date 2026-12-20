@@ -189,6 +189,7 @@ impl Client {
             expire_secs,
             reply,
             fwd: forwarded,
+            after: None,
         };
         self.fan_group(account, group, &payload).await
     }
@@ -294,6 +295,7 @@ impl Client {
             ts: now(),
             expire_secs,
             fwd: forwarded,
+            after: None,
         };
         for member in &group.members {
             if member.identity_key == me {

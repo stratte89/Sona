@@ -88,7 +88,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
 ) -> Result<T, String> {
     let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("{url}: HTTP {}", resp.status().as_u16()));
+        return Err(auditor::http_error(url, resp.status().as_u16()));
     }
     resp.json::<T>().await.map_err(|e| e.to_string())
 }

@@ -1,4 +1,5 @@
 use super::*;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// Frames the client sends over the socket.
 #[derive(Deserialize)]
@@ -82,9 +83,9 @@ pub(crate) async fn call_upgrade(
     };
     {
         let key = format!("call:{client}");
-        let mut inner = state.inner.lock().unwrap();
-        if !inner.rate.check(&key, now()) {
-            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+        let mut inner = state.lock_inner();
+        if let Err(wait) = inner.rate.admit(&key, now()) {
+            return rate_limited(wait);
         }
     }
     // The join limiter bounds the *rate*, not the *count* — and a paired room lives up
@@ -142,7 +143,7 @@ pub(crate) struct WsSlot {
 impl WsSlot {
     /// Claim a slot for `client`, or `None` if it is already at the cap.
     pub(crate) fn claim(state: &AppState, client: &str, kind: SocketKind) -> Option<Self> {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         let cap = match kind {
             SocketKind::Delivery => state.config.max_ws_per_client,
             SocketKind::Call => state.config.max_call_ws_per_client,
@@ -166,7 +167,7 @@ impl WsSlot {
 
 impl Drop for WsSlot {
     fn drop(&mut self) {
-        let mut inner = self.state.inner.lock().unwrap();
+        let mut inner = self.state.lock_inner();
         let counts = match self.kind {
             SocketKind::Delivery => &mut inner.ws_count,
             SocketKind::Call => &mut inner.call_ws_count,
@@ -221,21 +222,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
 
     // ── Step 2: register a live channel and flush anything queued. ──
     let (tx, mut rx) = unbounded_channel::<String>();
-    {
-        let mut inner = state.inner.lock().unwrap();
-        inner
-            .live
-            .entry(authed_hash.clone())
-            .or_default()
-            .push(tx.clone());
-        let hash = IdentityHash::from_hex(&authed_hash).expect("authed hash is valid hex");
-        for env in inner.store.fetch(&hash, now()) {
-            if let Ok(frame) = serde_json::to_string(&ServerFrame::Message { envelope: env }) {
-                let _ = tx.send(frame);
-            }
-        }
-    }
-    let _ = tx.send(serde_json::to_string(&ServerFrame::Ready).unwrap());
+    subscribe(&mut state.lock_inner(), &authed_hash, &tx);
 
     // ── Step 3: pump. One task forwards queued/live frames to the client; the main
     //    loop reads acks. Either side ending tears the connection down. ──
@@ -284,15 +271,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
             Message::Text(t) => {
                 if let Ok(ClientFrame::Ack { msg_id }) = serde_json::from_str(t.as_str()) {
                     if let Some(hash) = IdentityHash::from_hex(&authed_hash) {
-                        let mut inner = state.inner.lock().unwrap();
-                        // Both deletes must hit the SAME row set: the in-memory ack is
-                        // scoped to the authenticated mailbox, so the durable one must be
-                        // too (SP-05). `msg_id` alone is a shared namespace across every
-                        // device and self-sync copy of one logical message.
-                        inner.store.ack(&hash, &msg_id);
-                        if let Some(db) = &inner.db {
-                            let _ = db.delete_message(hash.as_str(), &msg_id);
-                        }
+                        take(&mut state.lock_inner(), &hash, msg_id);
                     }
                 }
             }
@@ -303,13 +282,74 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
 
     // ── Cleanup: stop forwarding and drop this connection's live channel. ──
     forward.abort();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if let Some(senders) = inner.live.get_mut(&authed_hash) {
         senders.retain(|s| !s.same_channel(&tx));
         if senders.is_empty() {
             inner.live.remove(&authed_hash);
         }
     }
+}
+
+/// Register `tx` as one of `hash`'s live sockets and queue its backlog (then `Ready`).
+///
+/// The backlog is handed over by the queue's writer, behind every write submitted before
+/// it: a message in memory whose commit is still running is not sent before it is
+/// committed, one whose insert failed is not sent at all, and a message queued after this
+/// point (sent live by its own job, which comes later) cannot overtake the backlog
+/// (`db::queue`). A held message that was not durable yet when the backlog ran is handed
+/// to this socket by the write that makes it durable (it captured this socket as live).
+pub(crate) fn subscribe(inner: &mut Inner, hash: &str, tx: &UnboundedSender<String>) {
+    inner
+        .live
+        .entry(hash.to_owned())
+        .or_default()
+        .push(tx.clone());
+    let to = IdentityHash::from_hex(hash).expect("authed hash is valid hex");
+    let backlog = inner.store.backlog(&to, now());
+    let flush = tx.clone();
+    let _ = inner.queue(
+        Vec::new(),
+        Some(Box::new(move |_| {
+            for (env, durable) in backlog {
+                if !durable.is_stored() {
+                    continue;
+                }
+                if let Ok(frame) = serde_json::to_string(&ServerFrame::Message { envelope: env }) {
+                    let _ = flush.send(frame);
+                }
+            }
+            let _ = flush.send(serde_json::to_string(&ServerFrame::Ready).unwrap());
+        })),
+        false,
+    );
+}
+
+/// The owner of `hash` took `msg_id` (its socket's ack): stop holding it, and delete its row.
+pub(crate) fn take(inner: &mut Inner, hash: &IdentityHash, msg_id: String) {
+    // Both deletes must hit the SAME row set: the in-memory ack is scoped to the
+    // authenticated mailbox, so the durable one must be too (SP-05). `msg_id` alone is a
+    // shared namespace across every device and self-sync copy of one logical message.
+    //
+    // Only a message memory held has a row to delete: every row the queue keeps on disk is
+    // held in memory too (a restart reloads them all, and drops from the disk what the
+    // mailbox's bounds shed). An ack of anything else writes nothing — without this, an
+    // account flooding its own socket with acks for ids it never held queued a delete per
+    // frame on the writer, ahead of everyone else's messages.
+    if !inner.store.ack(hash, &msg_id, now()) {
+        return;
+    }
+    // Not waited for: a crash before it commits redelivers the message after the restart,
+    // which at-least-once allows (as a crash just before the ack arrived would). Submitted
+    // after the message's own insert, so never applied before it.
+    let _ = inner.queue(
+        vec![crate::db::queue::Op::Delete {
+            target: hash.as_str().to_owned(),
+            msg_id,
+        }],
+        None,
+        false,
+    );
 }
 
 /// Outcome of validating an `Auth` frame.
@@ -336,7 +376,7 @@ fn authenticate(state: &AppState, frame: &str) -> AuthOutcome {
     else {
         return AuthOutcome::Failed;
     };
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Consume the nonce first (single-use even on failure).
     if !inner.challenges.consume(&hash, &nonce, now()) {
         return AuthOutcome::Failed;

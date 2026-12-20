@@ -2,6 +2,12 @@
 // Settings
 // ═══════════════════════════════════════════════════════════════════════════════
 async function openSettings() {
+  // Opening Settings always starts at the top. The pane is one long-lived element, so
+  // it would otherwise still be wherever it was scrolled to the last time it was closed.
+  // (Coming *back* to it from one of its own sub-screens does not pass through here,
+  // and keeps its place.)
+  const pane = $('[data-screen="settings"] .pane');
+  if (pane) pane.scrollTop = 0;
   show('settings');
   try {
     const st = await invoke('app_status');
@@ -18,6 +24,7 @@ async function openSettings() {
   window.__TAURI__.app.getVersion()
     .then((v) => { if (!$('#se-update-state').textContent) $('#se-update-state').textContent = `v${v}`; })
     .catch(() => {});
+  renderCrashRow();
   await renderMyAvatar();
   await renderAppLock();
   await renderPrivacy();

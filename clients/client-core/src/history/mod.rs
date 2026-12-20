@@ -18,8 +18,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{GroupMember, InboundEvent};
 
+mod attribution;
+#[cfg(test)]
+mod attribution_tests;
 mod model;
+mod order;
+#[cfg(test)]
+mod order_tests;
+pub use attribution::KT_BINDING_TTL;
 pub use model::*;
+use order::{insert_arrived, Arrival};
 
 /// The result of adopting a signed group-membership epoch (see
 /// [`History::adopt_group_epoch`]).
@@ -33,21 +41,6 @@ pub enum GroupEpochOutcome {
     /// Refused: bad signature, malformed structure, rollback/replay, or a broken chain. No
     /// state changed. Carries the specific reason.
     Refused(GroupEpochError),
-}
-
-/// Stable-insert `m` into a thread kept ordered by `sent_at`. Messages normally arrive
-/// in order (a plain append), but a **jittered multi-device self-sync copy** can land
-/// out of order — device A recorded A-then-B, while device B's outbox delivered B's copy
-/// before A's. Placing each message by its timestamp keeps every device's thread
-/// identical instead of one of them drifting into arrival order. Ties (same wall-clock
-/// second) keep arrival order, so a device's own same-second burst never reshuffles.
-/// Walks back only over strictly-later messages, so an in-order append stays O(1).
-fn insert_message_ordered(msgs: &mut Vec<StoredMessage>, m: StoredMessage) {
-    let mut i = msgs.len();
-    while i > 0 && msgs[i - 1].sent_at > m.sent_at {
-        i -= 1;
-    }
-    msgs.insert(i, m);
 }
 
 /// Convert an epoch's member entries to the display [`GroupMember`] roster.
@@ -99,6 +92,10 @@ pub struct History {
     /// verified rosters. Drives inbound device→account attribution.
     #[serde(default)]
     device_owner: HashMap<String, String>,
+    /// Single-device KT bindings learned on a resolve, device key → username and when. In
+    /// memory only (see `attribution`).
+    #[serde(skip)]
+    kt_bindings: HashMap<String, attribution::KtBinding>,
     /// This account's own primary (KT-bound) identity key, so a self-sync from one of our
     /// own devices can be authenticated as ours. Set once we know our roster.
     #[serde(default)]
@@ -214,7 +211,10 @@ impl History {
 
     /// [`record`](Self::record) with an optional quoted-reply reference and an optional
     /// timer CARRIED inside the message (see [`carried_delete_at`]); the carried value
-    /// beats the stored conversation timer.
+    /// beats the stored conversation timer. For a message sent from THIS device, recorded
+    /// once its post returned: it goes where the user sent it — at the end, above what
+    /// reached this device while it was being posted (inbound messages are placed by
+    /// [`apply_at`](Self::apply_at)).
     #[allow(clippy::too_many_arguments)]
     pub fn record_full(
         &mut self,
@@ -226,18 +226,45 @@ impl History {
         reply: Option<crate::ReplyRef>,
         expire_secs: Option<u64>,
     ) {
+        let here = Arrival::sent_here(sent_at);
+        self.record_text(
+            peer,
+            direction,
+            msg_id,
+            body,
+            sent_at,
+            reply,
+            expire_secs,
+            here,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_text(
+        &mut self,
+        peer: &str,
+        direction: Direction,
+        msg_id: &str,
+        body: &str,
+        sent_at: u64,
+        reply: Option<crate::ReplyRef>,
+        expire_secs: Option<u64>,
+        arrival: Arrival,
+    ) {
         let convo = self.conversations.entry(peer.to_string()).or_default();
         if convo.messages.iter().any(|m| m.msg_id == msg_id) {
             return; // dedup re-delivery
         }
         let delete_at = carried_delete_at(convo.disappearing_secs, expire_secs, sent_at);
-        insert_message_ordered(
+        insert_arrived(
             &mut convo.messages,
             StoredMessage {
                 msg_id: msg_id.to_string(),
                 direction,
                 body: body.to_string(),
                 sent_at,
+                received_at: 0,
+                from_device: None,
                 delete_at,
                 attachment: None,
                 sender: None,
@@ -250,6 +277,7 @@ impl History {
                 pinned: false,
                 forwarded: false,
             },
+            arrival,
         );
     }
 
@@ -271,6 +299,8 @@ impl History {
             direction: Direction::Incoming,
             body: text.to_string(),
             sent_at: at,
+            received_at: at,
+            from_device: None,
             delete_at: None,
             attachment: None,
             sender: None,
@@ -295,6 +325,8 @@ impl History {
             direction: Direction::Incoming,
             body: text.to_string(),
             sent_at: at,
+            received_at: at,
+            from_device: None,
             delete_at: None,
             attachment: None,
             sender: None,
@@ -319,6 +351,8 @@ impl History {
             direction: Direction::Incoming,
             body: text.to_string(),
             sent_at: at,
+            received_at: at,
+            from_device: None,
             delete_at: None,
             attachment: None,
             sender: None,
@@ -591,6 +625,7 @@ impl History {
 
     /// Record an attachment in the timeline (same disappearing-timer treatment as a
     /// message; `expire_secs` as in [`record_full`](Self::record_full)).
+    /// Sent from THIS device, like [`record_full`](Self::record_full).
     pub fn record_attachment(
         &mut self,
         peer: &str,
@@ -600,18 +635,43 @@ impl History {
         sent_at: u64,
         expire_secs: Option<u64>,
     ) {
+        let here = Arrival::sent_here(sent_at);
+        self.record_file(
+            peer,
+            direction,
+            msg_id,
+            attachment,
+            sent_at,
+            expire_secs,
+            here,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_file(
+        &mut self,
+        peer: &str,
+        direction: Direction,
+        msg_id: &str,
+        attachment: crate::AttachmentRef,
+        sent_at: u64,
+        expire_secs: Option<u64>,
+        arrival: Arrival,
+    ) {
         let convo = self.conversations.entry(peer.to_string()).or_default();
         if convo.messages.iter().any(|m| m.msg_id == msg_id) {
             return;
         }
         let delete_at = carried_delete_at(convo.disappearing_secs, expire_secs, sent_at);
-        insert_message_ordered(
+        insert_arrived(
             &mut convo.messages,
             StoredMessage {
                 msg_id: msg_id.to_string(),
                 direction,
                 body: attachment.filename.clone(),
                 sent_at,
+                received_at: 0,
+                from_device: None,
                 delete_at,
                 attachment: Some(attachment),
                 sender: None,
@@ -624,6 +684,7 @@ impl History {
                 pinned: false,
                 forwarded: false,
             },
+            arrival,
         );
     }
 
@@ -723,6 +784,8 @@ impl History {
     /// by msg_id. Silently ignored for an unknown group (we weren't invited).
     /// `expire_secs` is the timer carried inside the message ([`record_full`](Self::record_full));
     /// `reply` is set when the message quotes another in the same thread.
+    /// As recorded here, this is a message sent from THIS device (our own send, a forward);
+    /// inbound group messages are placed by [`apply_at`](Self::apply_at).
     #[allow(clippy::too_many_arguments)]
     pub fn record_group_message(
         &mut self,
@@ -734,6 +797,31 @@ impl History {
         expire_secs: Option<u64>,
         reply: Option<crate::ReplyRef>,
     ) {
+        let here = Arrival::sent_here(sent_at);
+        self.record_group_text(
+            group_id,
+            sender,
+            msg_id,
+            body,
+            sent_at,
+            expire_secs,
+            reply,
+            here,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_group_text(
+        &mut self,
+        group_id: &str,
+        sender: &str,
+        msg_id: &str,
+        body: &str,
+        sent_at: u64,
+        expire_secs: Option<u64>,
+        reply: Option<crate::ReplyRef>,
+        arrival: Arrival,
+    ) {
         let Some(g) = self.groups.get_mut(group_id) else {
             return;
         };
@@ -741,13 +829,15 @@ impl History {
             return;
         }
         let delete_at = carried_delete_at(g.disappearing_secs, expire_secs, sent_at);
-        insert_message_ordered(
+        insert_arrived(
             &mut g.messages,
             StoredMessage {
                 msg_id: msg_id.to_string(),
                 direction: Direction::Incoming,
                 body: body.to_string(),
                 sent_at,
+                received_at: 0,
+                from_device: None,
                 delete_at,
                 attachment: None,
                 sender: Some(sender.to_string()),
@@ -760,6 +850,7 @@ impl History {
                 pinned: false,
                 forwarded: false,
             },
+            arrival,
         );
     }
 
@@ -906,6 +997,29 @@ impl History {
         sent_at: u64,
         expire_secs: Option<u64>,
     ) {
+        let here = Arrival::sent_here(sent_at);
+        self.record_group_file(
+            group_id,
+            sender,
+            msg_id,
+            attachment,
+            sent_at,
+            expire_secs,
+            here,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_group_file(
+        &mut self,
+        group_id: &str,
+        sender: &str,
+        msg_id: &str,
+        attachment: crate::AttachmentRef,
+        sent_at: u64,
+        expire_secs: Option<u64>,
+        arrival: Arrival,
+    ) {
         let Some(g) = self.groups.get_mut(group_id) else {
             return;
         };
@@ -913,13 +1027,15 @@ impl History {
             return;
         }
         let delete_at = carried_delete_at(g.disappearing_secs, expire_secs, sent_at);
-        insert_message_ordered(
+        insert_arrived(
             &mut g.messages,
             StoredMessage {
                 msg_id: msg_id.to_string(),
                 direction: Direction::Incoming,
                 body: attachment.filename.clone(),
                 sent_at,
+                received_at: 0,
+                from_device: None,
                 delete_at,
                 attachment: Some(attachment),
                 sender: Some(sender.to_string()),
@@ -932,6 +1048,7 @@ impl History {
                 pinned: false,
                 forwarded: false,
             },
+            arrival,
         );
     }
 
@@ -952,6 +1069,8 @@ impl History {
             direction: Direction::Incoming,
             body: text.to_string(),
             sent_at: at,
+            received_at: at,
+            from_device: None,
             delete_at: None,
             attachment: None,
             sender: None,
@@ -993,6 +1112,7 @@ impl History {
         &mut self,
         group_id: &str,
         sender: &str,
+        device: &str,
         content: HeldGroupContent,
         now: u64,
     ) {
@@ -1008,6 +1128,7 @@ impl History {
             sender: sender.to_string(),
             received_at: now,
             content,
+            device: Some(device.to_string()),
         });
         if self.held_group_content.len() > MAX_HELD_GROUP_CONTENT_GROUPS {
             if let Some(stalest) = self
@@ -1053,8 +1174,13 @@ impl History {
                 continue;
             }
             let HeldGroupEvent {
-                sender, content, ..
+                sender,
+                content,
+                device,
+                ..
             } = h;
+            // Never shown before: placed as if it arrived now, where the user first sees it.
+            let held = Arrival::released(device.as_deref(), now);
             match content {
                 HeldGroupContent::Message {
                     msg_id,
@@ -1064,7 +1190,7 @@ impl History {
                     reply,
                     forwarded,
                 } => {
-                    self.record_group_message(
+                    self.record_group_text(
                         group_id,
                         &sender,
                         &msg_id,
@@ -1072,6 +1198,7 @@ impl History {
                         sent_at,
                         expire_secs,
                         reply,
+                        held,
                     );
                     if forwarded {
                         self.set_group_forwarded(group_id, &msg_id);
@@ -1084,13 +1211,14 @@ impl History {
                     expire_secs,
                     forwarded,
                 } => {
-                    self.record_group_attachment(
+                    self.record_group_file(
                         group_id,
                         &sender,
                         &msg_id,
                         attachment,
                         sent_at,
                         expire_secs,
+                        held,
                     );
                     if forwarded {
                         self.set_group_forwarded(group_id, &msg_id);
@@ -1121,6 +1249,20 @@ impl History {
     /// contact's linked devices is filed under the contact's stable primary key (a verified
     /// roster teaches the mapping), so all of a contact's devices appear as one chat.
     pub fn apply(&mut self, event: &InboundEvent) {
+        self.apply_at(event, unix_now());
+    }
+
+    /// [`apply`](Self::apply) for an event that reached this device at `now` (this
+    /// device's clock).
+    ///
+    /// Where a message goes in its thread: where it arrives, after everything already
+    /// there — never above another account's message because the sender's timestamp is
+    /// older, since two accounts' clocks can be any distance apart. The exceptions only
+    /// ever compare clocks that can be compared: a device's message goes above that same
+    /// device's later ones (they arrived out of order), and a prompt copy of our own
+    /// message from another of our devices goes back to where it was sent (see
+    /// `history::order`).
+    pub fn apply_at(&mut self, event: &InboundEvent, now: u64) {
         match event {
             InboundEvent::Message {
                 sender_identity_key,
@@ -1135,9 +1277,7 @@ impl History {
                 let convo = self.attribute_device(sender_identity_key);
                 // The message-request gate first: a stranger's text either rides along
                 // with their request (Held), or only the request row appears (Dropped).
-                if self.screen_inbound(&convo, sender_username, unix_now())
-                    == InboundScreen::Dropped
-                {
+                if self.screen_inbound(&convo, sender_username, now) == InboundScreen::Dropped {
                     return;
                 }
                 // Auto-add the sender to the address book so the conversation is visible and
@@ -1147,7 +1287,7 @@ impl History {
                 if !sender_username.is_empty() {
                     self.auto_pin_contact(sender_username, &convo);
                 }
-                self.record_full(
+                self.record_text(
                     &convo,
                     Direction::Incoming,
                     msg_id,
@@ -1155,6 +1295,7 @@ impl History {
                     *sent_at,
                     reply.clone(),
                     *expire_secs,
+                    Arrival::from_device(sender_identity_key, now),
                 );
                 if *forwarded {
                     self.set_forwarded(&convo, msg_id);
@@ -1197,9 +1338,7 @@ impl History {
                 let convo = self.attribute_device(sender_identity_key);
                 // Same request gate as a text message — an attachment reference from a
                 // stranger is content like any other.
-                if self.screen_inbound(&convo, sender_username, unix_now())
-                    == InboundScreen::Dropped
-                {
+                if self.screen_inbound(&convo, sender_username, now) == InboundScreen::Dropped {
                     return;
                 }
                 // Same auto-add as a text message: an attachment from a new sender must
@@ -1207,13 +1346,14 @@ impl History {
                 if !sender_username.is_empty() {
                     self.auto_pin_contact(sender_username, &convo);
                 }
-                self.record_attachment(
+                self.record_file(
                     &convo,
                     Direction::Incoming,
                     msg_id,
                     attachment.clone(),
                     *sent_at,
                     *expire_secs,
+                    Arrival::from_device(sender_identity_key, now),
                 );
                 if *forwarded {
                     self.set_forwarded(&convo, msg_id);
@@ -1239,7 +1379,7 @@ impl History {
                 sender_username,
             } => {
                 let convo = self.attribute_device(sender_identity_key);
-                self.screen_knock(&convo, sender_username, unix_now());
+                self.screen_knock(&convo, sender_username, now);
             }
             // Multi-device self-sync: a copy of something WE sent from another of our
             // devices. Honored only when the sending device is a verified member of our own
@@ -1254,6 +1394,7 @@ impl History {
                 reply,
                 expire_secs,
                 forwarded,
+                after,
             } => {
                 if self.is_own_device(sender_identity_key) {
                     // WE replied to this peer from another device — that is consent:
@@ -1262,7 +1403,7 @@ impl History {
                     if !peer_username.is_empty() {
                         self.auto_pin_contact(peer_username, peer_key);
                     }
-                    self.record_full(
+                    self.record_text(
                         peer_key,
                         Direction::Outgoing,
                         msg_id,
@@ -1270,6 +1411,7 @@ impl History {
                         *sent_at,
                         reply.clone(),
                         *expire_secs,
+                        Arrival::own_copy(sender_identity_key, now, after.as_deref()),
                     );
                     if *forwarded {
                         self.set_forwarded(peer_key, msg_id);
@@ -1284,6 +1426,7 @@ impl History {
                 attachment,
                 expire_secs,
                 forwarded,
+                after,
             } => {
                 if self.is_own_device(sender_identity_key) {
                     // Same consent rule as SelfSentText.
@@ -1292,13 +1435,14 @@ impl History {
                         self.auto_pin_contact(peer_username, peer_key);
                     }
                     let ts = attachment.ts;
-                    self.record_attachment(
+                    self.record_file(
                         peer_key,
                         Direction::Outgoing,
                         msg_id,
                         attachment.clone(),
                         ts,
                         *expire_secs,
+                        Arrival::own_copy(sender_identity_key, now, after.as_deref()),
                     );
                     if *forwarded {
                         self.set_forwarded(peer_key, msg_id);
@@ -1333,24 +1477,25 @@ impl History {
                     // The ORIGINAL sender is what the gate screens here — our primary
                     // forwarding a stranger's message must not smuggle it past the
                     // request gate on this device.
-                    if self.screen_inbound(&convo, from_username, unix_now())
-                        == InboundScreen::Dropped
-                    {
+                    if self.screen_inbound(&convo, from_username, now) == InboundScreen::Dropped {
                         return;
                     }
                     if !from_username.is_empty() {
                         self.auto_pin_contact(from_username, &convo);
                     }
+                    // Placed as the original sender's message, arriving now.
+                    let arrival = Arrival::from_device(from_key, now);
                     match attachment {
-                        Some(att) => self.record_attachment(
+                        Some(att) => self.record_file(
                             &convo,
                             Direction::Incoming,
                             msg_id,
                             att.clone(),
                             *sent_at,
                             *expire_secs,
+                            arrival,
                         ),
-                        None => self.record_full(
+                        None => self.record_text(
                             &convo,
                             Direction::Incoming,
                             msg_id,
@@ -1358,6 +1503,7 @@ impl History {
                             *sent_at,
                             reply.clone(),
                             *expire_secs,
+                            arrival,
                         ),
                     }
                 }
@@ -1386,7 +1532,7 @@ impl History {
                         avatar: sanitize_avatar(avatar.clone()),
                         epoch: epoch.clone(),
                     };
-                    if self.screen_group_invite(&convo, held, unix_now()) {
+                    if self.screen_group_invite(&convo, held, now) {
                         return;
                     }
                 }
@@ -1432,14 +1578,14 @@ impl History {
                             self.record_group_system(
                                 &epoch.group_id,
                                 "You were removed from the group",
-                                unix_now(),
+                                now,
                             );
                         } else if !was_member && is_member {
                             self.set_group_left(&epoch.group_id, false);
                             self.record_group_system(
                                 &epoch.group_id,
                                 "You were added back to the group",
-                                unix_now(),
+                                now,
                             );
                         }
                     }
@@ -1460,12 +1606,14 @@ impl History {
                 expire_secs,
                 reply,
                 forwarded,
+                after,
             } => {
                 let sender = self.attribute_device(sender_identity_key);
                 if self.group_member_label(group_id, &sender).is_none() {
                     self.hold_group_content(
                         group_id,
                         &sender,
+                        sender_identity_key,
                         HeldGroupContent::Message {
                             msg_id: msg_id.clone(),
                             body: body.clone(),
@@ -1474,11 +1622,17 @@ impl History {
                             reply: reply.clone(),
                             forwarded: *forwarded,
                         },
-                        unix_now(),
+                        now,
                     );
                     return;
                 }
-                self.record_group_message(
+                // Ours from another of our devices: it may say where it goes.
+                let arrival = if self.is_own_device(sender_identity_key) {
+                    Arrival::own_copy(sender_identity_key, now, after.as_deref())
+                } else {
+                    Arrival::from_device(sender_identity_key, now)
+                };
+                self.record_group_text(
                     group_id,
                     &sender,
                     msg_id,
@@ -1486,6 +1640,7 @@ impl History {
                     *sent_at,
                     *expire_secs,
                     reply.clone(),
+                    arrival,
                 );
                 if *forwarded {
                     self.set_group_forwarded(group_id, msg_id);
@@ -1506,11 +1661,12 @@ impl History {
                     self.hold_group_content(
                         group_id,
                         &sender,
+                        sender_identity_key,
                         HeldGroupContent::Edit {
                             msg_id: msg_id.clone(),
                             body: body.clone(),
                         },
-                        unix_now(),
+                        now,
                     );
                     return;
                 }
@@ -1526,10 +1682,11 @@ impl History {
                     self.hold_group_content(
                         group_id,
                         &sender,
+                        sender_identity_key,
                         HeldGroupContent::Delete {
                             msg_id: msg_id.clone(),
                         },
-                        unix_now(),
+                        now,
                     );
                     return;
                 }
@@ -1550,7 +1707,7 @@ impl History {
                 };
                 if self.rename_group(group_id, name) {
                     let chip = format!("{} renamed the group to \"{}\"", who, name.trim());
-                    self.record_group_system(group_id, &chip, unix_now());
+                    self.record_group_system(group_id, &chip, now);
                 }
             }
             InboundEvent::GroupMemberLeft {
@@ -1564,13 +1721,9 @@ impl History {
                 if who == "You" {
                     // Our own other device left the group: converge (block sends here too).
                     self.set_group_left(group_id, true);
-                    self.record_group_system(group_id, "You left the group", unix_now());
+                    self.record_group_system(group_id, "You left the group", now);
                 } else if self.remove_group_member(group_id, &sender).is_some() {
-                    self.record_group_system(
-                        group_id,
-                        &format!("{who} left the group"),
-                        unix_now(),
-                    );
+                    self.record_group_system(group_id, &format!("{who} left the group"), now);
                 }
             }
             InboundEvent::GroupAttachment {
@@ -1581,12 +1734,14 @@ impl History {
                 sent_at,
                 expire_secs,
                 forwarded,
+                after,
             } => {
                 let sender = self.attribute_device(sender_identity_key);
                 if self.group_member_label(group_id, &sender).is_none() {
                     self.hold_group_content(
                         group_id,
                         &sender,
+                        sender_identity_key,
                         HeldGroupContent::Attachment {
                             msg_id: msg_id.clone(),
                             attachment: attachment.clone(),
@@ -1594,17 +1749,24 @@ impl History {
                             expire_secs: *expire_secs,
                             forwarded: *forwarded,
                         },
-                        unix_now(),
+                        now,
                     );
                     return;
                 }
-                self.record_group_attachment(
+                // Ours from another of our devices: it may say where it goes.
+                let arrival = if self.is_own_device(sender_identity_key) {
+                    Arrival::own_copy(sender_identity_key, now, after.as_deref())
+                } else {
+                    Arrival::from_device(sender_identity_key, now)
+                };
+                self.record_group_file(
                     group_id,
                     &sender,
                     msg_id,
                     attachment.clone(),
                     *sent_at,
                     *expire_secs,
+                    arrival,
                 );
                 if *forwarded {
                     self.set_group_forwarded(group_id, msg_id);
@@ -1687,12 +1849,13 @@ impl History {
                     self.hold_group_content(
                         group_id,
                         &sender,
+                        sender_identity_key,
                         HeldGroupContent::Reaction {
                             target_msg_id: target_msg_id.clone(),
                             emoji: emoji.clone(),
                             add: *add,
                         },
-                        unix_now(),
+                        now,
                     );
                     return;
                 }
@@ -1824,6 +1987,19 @@ impl History {
         (removed, chats)
     }
 
+    /// The message a copy of ours to our other devices names as the one it followed in
+    /// this 1:1 (or note-to-self) thread: the last before `msg_id`, or the last one if
+    /// `msg_id` is not recorded yet (see `order::anchor_before`).
+    pub(crate) fn anchor_for(&self, peer: &str, msg_id: Option<&str>) -> Option<String> {
+        order::anchor_before(self.messages(peer), msg_id)
+    }
+
+    /// [`anchor_for`](Self::anchor_for) in a group thread.
+    pub(crate) fn group_anchor_for(&self, group_id: &str, msg_id: Option<&str>) -> Option<String> {
+        let g = self.groups.get(group_id)?;
+        order::anchor_before(&g.messages, msg_id)
+    }
+
     /// The messages in a conversation (empty slice if none).
     pub fn messages(&self, peer: &str) -> &[StoredMessage] {
         self.conversations.get(peer).map_or(&[], |c| &c.messages)
@@ -1903,20 +2079,6 @@ impl History {
     pub fn mark_session_reset(&mut self, peer: &str, now: u64) {
         if let Some(pin) = self.contacts.values_mut().find(|p| p.identity_key == peer) {
             pin.last_session_reset = Some(now);
-        }
-    }
-
-    /// One-time heal for vaults written before ordered inserts existed: stable-sort every
-    /// 1:1 and group thread by `sent_at`, so a history that had drifted into multi-device
-    /// self-sync *arrival* order snaps back to chronological order. Stable, so a same-second
-    /// burst keeps its existing relative order. Cheap on an already-ordered thread. Called
-    /// once at unlock; new messages stay ordered via [`insert_message_ordered`].
-    pub fn normalize_message_order(&mut self) {
-        for c in self.conversations.values_mut() {
-            c.messages.sort_by_key(|m| m.sent_at);
-        }
-        for g in self.groups.values_mut() {
-            g.messages.sort_by_key(|m| m.sent_at);
         }
     }
 
@@ -2786,6 +2948,50 @@ impl History {
             .collect()
     }
 
+    /// What may be posted at `now`, keeping each recipient mailbox's queue order: for every
+    /// mailbox the run of its queued envelopes, oldest first, up to the first one not due
+    /// yet. A copy whose jitter ended sooner than an older one's to the same device waits for
+    /// it (every copy still goes no earlier than its own due time): copies of one session
+    /// arrive in the order they were sealed, and a device placing late copies by arrival
+    /// shows them in the order they were sent.
+    pub fn outbox_due_in_order(&self, now: u64) -> Vec<protocol_types::Envelope> {
+        let mut waiting = std::collections::HashSet::new();
+        let mut due = Vec::new();
+        for item in &self.outbox {
+            let to = item.envelope.to.as_str();
+            if waiting.contains(to) {
+                continue;
+            }
+            if item.due_at > now {
+                waiting.insert(to.to_string());
+                continue;
+            }
+            due.push(item.envelope.clone());
+        }
+        due
+    }
+
+    /// Does the outbox hold anything for `mailbox` (due or not, or being posted)? Something
+    /// sealed to that device now must not be posted before it.
+    pub fn outbox_holds(&self, mailbox: &str) -> bool {
+        self.outbox
+            .iter()
+            .any(|item| item.envelope.to.as_str() == mailbox)
+    }
+
+    /// Make queued `envelopes` due at `due_at` (matched by recipient + message id): a held
+    /// copy released, or held again.
+    pub fn outbox_set_due(&mut self, envelopes: &[protocol_types::Envelope], due_at: u64) {
+        for item in &mut self.outbox {
+            if envelopes
+                .iter()
+                .any(|e| e.msg_id == item.envelope.msg_id && e.to == item.envelope.to)
+            {
+                item.due_at = due_at;
+            }
+        }
+    }
+
     /// Drop a posted envelope from the outbox (matched by recipient + message id).
     pub fn outbox_ack(&mut self, env: &protocol_types::Envelope) {
         self.outbox
@@ -2978,10 +3184,14 @@ impl History {
     /// yet, or rotated their key. Without a refresh,
     /// [`screen_inbound`](Self::screen_inbound)'s spoof rule drops the content.
     /// Returns the username whose roster should be re-resolved.
+    ///
+    /// Nor is a key a recent resolve found to be `claimed`'s KT binding — an account with
+    /// no roster, whose key nothing else attributes (`attribution`).
     pub fn device_resolution_candidate(&self, sender_key: &str, claimed: &str) -> Option<String> {
         if claimed.is_empty()
             || self.device_owner.contains_key(sender_key)
             || self.contacts.values().any(|p| p.identity_key == sender_key)
+            || self.kt_bound(sender_key, claimed)
         {
             return None;
         }
@@ -3102,12 +3312,9 @@ impl History {
             if dst.disappearing_secs.is_none() {
                 dst.disappearing_secs = convo.disappearing_secs;
             }
-            for m in &convo.messages {
-                if !dst.messages.iter().any(|x| x.msg_id == m.msg_id) {
-                    dst.messages.push(m.clone());
-                }
-            }
-            dst.messages.sort_by_key(|m| m.sent_at);
+            // Nothing this device already shows moves; what the other device adds goes in
+            // where that device had it.
+            order::merge_threads(&mut dst.messages, &convo.messages);
         }
         for (u, pin) in &other.contacts {
             self.contacts
@@ -3552,7 +3759,7 @@ mod tests {
 
     fn epoch_keypair() -> (SigningKey, String) {
         use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         (
             sk.clone(),
             STANDARD_NO_PAD.encode(sk.verifying_key().as_bytes()),
@@ -3904,6 +4111,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            after: None,
         });
         h.apply(&InboundEvent::GroupReaction {
             sender_identity_key: "carol-idk".into(),
@@ -3977,6 +4185,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            after: None,
         });
         assert!(h.group_message("g1", "b1").is_some());
         // Admin kicks bob at seq 1.
@@ -4008,6 +4217,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            after: None,
         });
         h.apply(&InboundEvent::GroupMessageEdited {
             sender_identity_key: "bob-idk".into(),
@@ -4058,6 +4268,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            after: None,
         });
         assert!(h.group("g1").is_none());
         let g0 = GroupEpoch::genesis(
@@ -4095,6 +4306,7 @@ mod tests {
                 expire_secs: None,
                 reply: None,
                 forwarded: false,
+                after: None,
             });
         }
         let held = h.held_group_content.get("g1").expect("held");
@@ -4485,6 +4697,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            after: None,
         });
         let msgs = h.messages("bobkey");
         assert_eq!(msgs.len(), 1);
@@ -4501,6 +4714,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            after: None,
         });
         assert_eq!(
             h.messages("bobkey").len(),
@@ -5352,6 +5566,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            after: None,
         });
         assert!(!h.is_request_pending("strangerkey"));
     }
@@ -5458,5 +5673,31 @@ mod tests {
         let invites = &pin.request.as_ref().unwrap().invites;
         assert!(invites.len() <= MAX_HELD_INVITES);
         assert!(invites.iter().filter(|i| i.group_id == "g0").count() <= 1);
+    }
+    #[test]
+    fn outbox_due_in_order_keeps_each_mailboxs_queue() {
+        let env = |to: &str, id: &str| protocol_types::Envelope {
+            to: protocol_types::IdentityHash::from_identifier(to),
+            ciphertext: String::new(),
+            kind: protocol_types::PayloadKind::Message,
+            msg_id: id.into(),
+            expires_at: None,
+            wake: Default::default(),
+            raw_identifier: None,
+        };
+        let mut h = History::new();
+        h.outbox_push(vec![env("laptop", "a1")], 108);
+        h.outbox_push(vec![env("laptop", "a2"), env("phone", "p1")], 101);
+        h.outbox_push(vec![env("phone", "p2")], 100);
+        let ids =
+            |v: Vec<protocol_types::Envelope>| v.into_iter().map(|e| e.msg_id).collect::<Vec<_>>();
+        // Due by their own time alone, a2 would overtake a1 at the laptop.
+        assert_eq!(ids(h.outbox_due(102)), vec!["a2", "p1", "p2"]);
+        // In order: the laptop waits for a1; the phone's queue is all due.
+        assert_eq!(ids(h.outbox_due_in_order(102)), vec!["p1", "p2"]);
+        assert_eq!(
+            ids(h.outbox_due_in_order(108)),
+            vec!["a1", "a2", "p1", "p2"]
+        );
     }
 }

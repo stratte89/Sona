@@ -300,7 +300,7 @@ async fn the_kt_read_endpoints_are_metered() {
     let bob_hash = register(&state, &mut bob, "bob-acct", 1).await;
 
     let mut limited = false;
-    for _ in 0..80 {
+    for _ in 0..=server::state::KT_READS_PER_MINUTE {
         let (status, _) = get(&state, &format!("/v1/kt/proof/{bob_hash}")).await;
         if status == StatusCode::TOO_MANY_REQUESTS {
             limited = true;

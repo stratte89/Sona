@@ -266,6 +266,7 @@ impl Client {
                 }))
                 .send()
                 .await?;
+            self.forget_reused_routes();
             crate::ensure_ok(resp).await?;
         }
 
@@ -330,6 +331,28 @@ impl Client {
             .collect();
         let _ = history.pin_roster(username, binding_seq, roster.seq, my_idk, rdevices);
     }
+    /// Does the KT log still bind the account `username_hash` to `my_identity_key`? The
+    /// network half of [`finish_primary_demotion`](Self::finish_primary_demotion)'s usual
+    /// answer ("still primary"), needing no account, so a shell can ask it without holding
+    /// the lock that guards its account.
+    pub async fn still_bound_to(&self, username_hash: &str, my_identity_key: &str) -> Result<bool> {
+        Ok(self.fetch_verified_entry(username_hash).await?.identity_key == my_identity_key)
+    }
+    /// (Old primary, still bound) A pending transfer whose offered target has since left
+    /// the account can never complete: drop its marker, so the caller stops polling for it.
+    /// No network.
+    pub fn drop_stale_demotion(history: &mut History, username: &str) {
+        if let Some(p) = history.pending_demotion().cloned() {
+            let target_gone = history.pinned_roster(username).is_some_and(|pin| {
+                !pin.devices
+                    .iter()
+                    .any(|d| d.device_id == p.target_device_id)
+            });
+            if target_gone {
+                history.clear_pending_demotion();
+            }
+        }
+    }
     /// (Old primary) Check whether a pending primary transfer we offered has completed,
     /// and if so demote this device to its pre-minted linked identity. Returns `true`
     /// exactly once — when the demotion was applied (the caller must then re-subscribe
@@ -352,21 +375,9 @@ impl Client {
     ) -> Result<bool> {
         let username = account.account_id().to_string();
         let username_hash = account.identity_hash().as_str().to_string();
-        let entry = self.fetch_verified_entry(&username_hash).await?;
-        if entry.identity_key == account.ratchet_ref().identity_key() {
-            // We still hold the binding — the target hasn't accepted (yet). If the
-            // offered target has since been revoked, the offer can never complete:
-            // drop the stale pending marker so the caller stops polling for it.
-            if let Some(p) = history.pending_demotion().cloned() {
-                let target_gone = history.pinned_roster(&username).is_some_and(|pin| {
-                    !pin.devices
-                        .iter()
-                        .any(|d| d.device_id == p.target_device_id)
-                });
-                if target_gone {
-                    history.clear_pending_demotion();
-                }
-            }
+        let my_key = account.ratchet_ref().identity_key();
+        if self.still_bound_to(&username_hash, &my_key).await? {
+            Self::drop_stale_demotion(history, &username);
             return Ok(false);
         }
         // The binding moved. Resolve the (verified, rollback-pinned) roster and find

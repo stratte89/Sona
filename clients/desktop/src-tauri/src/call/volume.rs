@@ -85,21 +85,59 @@ fn effective(gain: u32, username: &str) -> u32 {
 /// in a group call — "remembered for future calls with this person" would be a lie if it
 /// only worked in one of them.
 async fn push_to_engine(state: &State<'_, AppState>, username: &str, effective: u32) {
-    let s = state.inner.lock().await;
-    if let Some(c) = s.call.as_ref() {
-        if c.peer_username == username {
-            c.toggles
+    push_gain(&*state.inner.lock().await, username, effective);
+}
+
+/// [`push_to_engine`]'s work, under the session lock.
+fn push_gain(s: &crate::state::Session, username: &str, effective: u32) {
+    // The 1:1 call, reconnecting included: a resumed session keeps the gain its toggles
+    // already hold, so a change made while it drops and comes back is still a change.
+    if let Some((peer, media)) = crate::live_call(s) {
+        if peer == username {
+            media
+                .toggles
                 .voice_gain
                 .store(effective, std::sync::atomic::Ordering::Relaxed);
         }
     }
     if let Some(g) = s.group_call.as_ref() {
-        // The group engine keys legs by identity key, since a leg exists before its
-        // username has been resolved out of history.
-        if let Some(key) = s.history.pinned_contact_key(username) {
-            g.gains.set(key, effective);
+        for key in member_leg_keys(s, g, username) {
+            g.gains.set(&key, effective);
         }
     }
+}
+
+/// Every key a member's leg in this group call can be known by. The group engine keys a
+/// leg by the identity key of the **device** on it (a leg exists before its username has
+/// been resolved out of history), and only the device that won its account's answer joins
+/// — so a member who answered on a linked device is in the call under that device's key,
+/// not their account's. Setting the account's key alone (as this did) left such a member
+/// at their old level, and audible after being muted for the call.
+///
+/// The account's pinned key, every device of their verified roster (a leg not up yet, or
+/// re-joined from another device), and any connected leg named after them.
+fn member_leg_keys(
+    s: &crate::state::Session,
+    g: &crate::state::GroupCallCtl,
+    username: &str,
+) -> HashSet<String> {
+    let mut keys: HashSet<String> = s
+        .history
+        .pinned_contact_key(username)
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    if let Some(roster) = s.history.pinned_roster(username) {
+        keys.extend(roster.devices.iter().map(|d| d.identity_key.clone()));
+    }
+    let connected = g.connected.lock().unwrap_or_else(|p| p.into_inner());
+    keys.extend(
+        connected
+            .iter()
+            .filter(|(_, name)| name.as_str() == username)
+            .map(|(key, _)| key.clone()),
+    );
+    keys
 }
 
 /// This contact's saved voice level, and whether they are muted for this call.
@@ -167,10 +205,29 @@ pub async fn call_set_voice_muted(
     Ok(())
 }
 
-/// The peer's shared-audio level for this call.
+/// The stage whose sharers' levels a share-volume command naming `username` reaches: a
+/// group call's running the media engine. Without a name — a 1:1 call's page, which never
+/// sends one — or with no such call, the one level of a 1:1 call, as always.
+fn sharer_stage(
+    username: Option<String>,
+) -> Option<(crate::call::group_stage::GroupStage, String)> {
+    let username = username?;
+    crate::call::group_stage::live().map(|stage| (stage, username))
+}
+
+/// The peer's shared-audio level for this call — or, in a group call, `username`'s (each
+/// sharer has their own, per call; see `call::group_stage`).
 #[tauri::command]
-pub fn call_share_volume() -> ShareVolume {
+pub fn call_share_volume(username: Option<String>) -> ShareVolume {
     use std::sync::atomic::Ordering;
+    if let Some((stage, username)) = sharer_stage(username) {
+        let (gain, muted) = stage.share_volume(&username);
+        return ShareVolume {
+            gain,
+            muted,
+            max: GAIN_MAX,
+        };
+    }
     ShareVolume {
         gain: crate::audio::SHARE_AUDIO_GAIN.load(Ordering::Relaxed),
         muted: crate::audio::SHARE_AUDIO_MUTED.load(Ordering::Relaxed),
@@ -178,17 +235,54 @@ pub fn call_share_volume() -> ShareVolume {
     }
 }
 
-/// Set the shared-audio level. Per-call: it resets with the call.
+/// Set the shared-audio level (in a group call, `username`'s). Per-call: it resets with the
+/// call.
 #[tauri::command]
-pub fn call_set_share_gain(percent: u32) {
-    crate::audio::SHARE_AUDIO_GAIN
-        .store(percent.min(GAIN_MAX), std::sync::atomic::Ordering::Relaxed);
+pub fn call_set_share_gain(percent: u32, username: Option<String>) {
+    let percent = percent.min(GAIN_MAX);
+    match sharer_stage(username) {
+        Some((stage, username)) => stage.set_share_gain(&username, percent),
+        None => crate::audio::SHARE_AUDIO_GAIN.store(percent, std::sync::atomic::Ordering::Relaxed),
+    }
 }
 
-/// Mute or un-mute the peer's shared audio without losing the slider position.
+/// Mute or un-mute the peer's shared audio (in a group call, `username`'s) without losing
+/// the slider position.
 #[tauri::command]
-pub fn call_set_share_muted(muted: bool) {
-    crate::audio::SHARE_AUDIO_MUTED.store(muted, std::sync::atomic::Ordering::Relaxed);
+pub fn call_set_share_muted(muted: bool, username: Option<String>) {
+    match sharer_stage(username) {
+        Some((stage, username)) => stage.set_share_muted(&username, muted),
+        None => crate::audio::SHARE_AUDIO_MUTED.store(muted, std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// How deep the peer's shared audio is buffered before it is played, in milliseconds
+/// (`0` = automatic), and the depths on offer.
+///
+/// The listener's own setting, about their own connection: a deeper buffer rides out a
+/// worse link at the cost of the shared sound arriving that much later. It does not
+/// touch the peer's voice, which keeps its own short buffer whatever this is set to.
+/// Unlike the volume it is not per-call — a bad connection is still bad on the next
+/// call — so the UI persists it and re-applies it when a call connects.
+#[derive(Serialize)]
+pub struct ShareBuffer {
+    pub ms: u32,
+    pub choices: [u32; 4],
+}
+
+#[tauri::command]
+pub fn call_share_buffer() -> ShareBuffer {
+    ShareBuffer {
+        ms: crate::audio::SHARE_BUFFER_MS.load(std::sync::atomic::Ordering::Relaxed),
+        choices: crate::audio::SHARE_BUFFER_CHOICES,
+    }
+}
+
+/// Set the shared-audio buffer depth. Applies to a share already playing at once.
+/// Returns the depth actually set (a value not on offer is moved to the nearest).
+#[tauri::command]
+pub fn call_set_share_buffer(ms: u32) -> u32 {
+    crate::audio::set_share_buffer(ms)
 }
 
 #[cfg(test)]
@@ -210,6 +304,51 @@ mod tests {
             m.remove("bob");
         });
         assert_eq!(effective(140, "bob"), 140, "un-mute returns to the slider");
+    }
+
+    /// A member in a group call on a linked device: their leg is keyed by that device's
+    /// identity key, not their account's. A level set (or a mute) mid-call has to reach it.
+    #[test]
+    fn a_volume_change_reaches_a_member_on_a_linked_device() {
+        let mut s = crate::state::Session::default();
+        s.history.pin_contact("carol", "carol-phone", true);
+        s.history
+            .pin_roster(
+                "carol",
+                1,
+                1,
+                "carol-phone",
+                [
+                    ("0", "carol-phone"),
+                    ("c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0", "carol-desktop"),
+                ]
+                .map(|(device_id, key)| client_core::history::RosterDevice {
+                    device_id: device_id.into(),
+                    identity_key: key.into(),
+                    signing_key: String::new(),
+                })
+                .to_vec(),
+            )
+            .unwrap();
+        let call = crate::call::system::switches_tests::a_group_call(
+            "ring",
+            crate::call::switches::CallMedia::inert(),
+        );
+        // Carol answered on her desktop: that is the leg in the call.
+        call.connected
+            .lock()
+            .unwrap()
+            .insert("carol-desktop".into(), "carol".into());
+        s.group_call = Some(call);
+        push_gain(&s, "carol", 40);
+        let gains = &s.group_call.as_ref().unwrap().gains;
+        assert_eq!(
+            gains.get("carol-desktop"),
+            40,
+            "the leg in the call kept its level"
+        );
+        push_gain(&s, "carol", 0); // muted for this call
+        assert_eq!(gains.get("carol-desktop"), 0, "muted, and still heard");
     }
 
     /// Ending a call clears mute but must not touch anything saved.

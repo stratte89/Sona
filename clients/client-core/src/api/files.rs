@@ -37,7 +37,7 @@ impl Client {
         let content_hash = STANDARD_NO_PAD.encode(Sha256::digest(&padded));
 
         let resp = self
-            .http
+            .bulk
             .post(format!("{}/v1/blobs", self.base_url))
             .body(padded)
             .send()

@@ -168,3 +168,43 @@ pub(super) fn pinned_device(input: bool) -> Option<cpal::Device> {
     }
     None
 }
+
+/// The stream configuration for `device_host`'s device, opened during the attempt on
+/// `attempt` (see `open_streams`).
+///
+/// A pinned device is looked up across every host and opened inside whichever host the
+/// call happens to be trying — ALSA first. Framed by *that* host, a pinned PulseAudio
+/// device was left to choose its own buffer: two seconds of prefill on the playout and
+/// two-second lumps on the microphone, for anyone who picked their device in the call
+/// settings on a machine whose devices are listed by the PulseAudio host. The device's
+/// own host is the one whose rules apply. Unknown (an id that cannot be read) is the
+/// attempt's, which is what an unpinned device belongs to anyway.
+pub(super) fn device_config(
+    cfg: cpal::StreamConfig,
+    device_host: Option<cpal::HostId>,
+    attempt: cpal::HostId,
+) -> cpal::StreamConfig {
+    super::host_config(cfg, device_host.unwrap_or(attempt))
+}
+
+/// The id of the device the call's playout was last opened on.
+///
+/// For the screen share's echo floor (`aec::duck`), which has to know whether the far
+/// end's voice can be in what the share captures at all. On Windows the share captures
+/// the *default* output, and the call may be playing into another one; then there is no
+/// echo to guard against, and turning the share down every time the far end speaks
+/// would be a fault of its own.
+static PLAYOUT_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// See [`PLAYOUT_ID`]. `None` until a call has opened its playout.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn playout_id() -> Option<String> {
+    PLAYOUT_ID.lock().ok().and_then(|id| id.clone())
+}
+
+/// Record the device a call's playout has just been opened on.
+pub(super) fn note_playout(id: &str) {
+    if let Ok(mut held) = PLAYOUT_ID.lock() {
+        *held = Some(id.to_string());
+    }
+}

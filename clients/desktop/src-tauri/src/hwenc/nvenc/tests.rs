@@ -173,3 +173,148 @@ fn a_second_encoder_never_condemns_the_first() {
         }
     }
 }
+
+/// Every size the screen scaler can hand the encoder, not only the halves of a monitor:
+/// a fraction of 1080p (1440×810), an ultrawide at the top width (1920×804), a laptop
+/// panel (1366×768, whose chroma rows are an odd 683 wide). 810 and 804 are not whole
+/// macroblocks; the encoder pads to them and crops in the stream, and the picture has to
+/// come back out of a cold decoder at the size it went in.
+#[test]
+#[ignore]
+fn encodes_every_size_the_screen_scaler_makes() {
+    let mut enc = match Encoder::open(video::Content::Screen) {
+        Ok(e) => e,
+        Err(e) => panic!("NVENC did not open: {e}"),
+    };
+    for (w, h) in [
+        (1440, 810),
+        (1920, 804),
+        (1366, 768),
+        (1280, 720),
+        (1000, 600),
+        (960, 540),
+        (1920, 1080),
+    ] {
+        let mut first = Vec::new();
+        let mut warm = video::Decoder::new().expect("decoder");
+        let mut decoded = 0;
+        for i in 0..6 {
+            let au = enc.encode(&frame(w, h, i)).expect("encode");
+            if au.is_empty() {
+                continue;
+            }
+            if first.is_empty() {
+                first = au.clone();
+            }
+            if let Some(out) = warm.decode(&au).expect("decode") {
+                assert_eq!((out.width, out.height), (w, h));
+                decoded += 1;
+            }
+        }
+        assert!(decoded >= 4, "{w}x{h}: {decoded} of 6 decoded");
+        let mut cold = video::Decoder::new().expect("decoder");
+        let out = cold
+            .decode(&first)
+            .expect("cold decode")
+            .expect("first access unit carried no keyframe");
+        assert_eq!((out.width, out.height), (w, h), "{w}x{h} came back wrong");
+    }
+}
+
+/// The screen's size follows its encoder's quantiser, read out of the bitstream
+/// (`client_core::media::qp`) rather than asked of each backend. NVENC writes Main
+/// profile — CABAC, which OpenH264 never does — and every frame of it has to be readable,
+/// and follow the rate: a starved rate coded coarser than a generous one.
+#[test]
+#[ignore]
+fn the_quantiser_can_be_read_from_what_nvenc_writes() {
+    use client_core::media::qp::SliceQp;
+    let mut means = Vec::new();
+    for bitrate in [150_000u32, 6_000_000] {
+        let mut enc = match Encoder::open(video::Content::Screen) {
+            Ok(e) => e,
+            Err(e) => panic!("NVENC did not open: {e}"),
+        };
+        enc.set_rate(bitrate, 20.0);
+        let mut reader = SliceQp::new();
+        let mut qps = Vec::new();
+        for i in 0..40 {
+            let au = enc.encode(&frame(1280, 720, i)).expect("encode");
+            if au.is_empty() {
+                continue;
+            }
+            let qp = reader.read(&au);
+            assert!(qp.is_some(), "{bitrate}: frame {i} unreadable");
+            qps.push(qp.unwrap_or_default() as f64);
+        }
+        assert!(qps.len() >= 30, "{bitrate}: {} frames", qps.len());
+        eprintln!("NVENC at {bitrate} bit/s: QP {qps:?}");
+        means.push(qps[5..].iter().sum::<f64>() / (qps.len() - 5) as f64);
+    }
+    assert!(
+        means[0] > means[1] + 6.0,
+        "mean QP {:.1} starved, {:.1} generous",
+        means[0],
+        means[1]
+    );
+}
+
+/// Every rung of the screen's ladder through one encoder, the way the engine moves it
+/// (`set_rate`, which reopens the session) — up to the two at thirty frames a second and
+/// back down. Each reopen has to go on decoding in the decoder the peer already has, and
+/// each rung's frames have to stay inside what its bitrate and frame rate give a frame:
+/// the VBV is one frame (see `initialize`), and a frame over it is a burst the pacing has
+/// to absorb.
+#[test]
+#[ignore]
+fn follows_every_rung_of_the_screen_ladder_and_back() {
+    let ladder = client_core::media::uplink::SCREEN_LADDER;
+    let mut enc = match Encoder::open(video::Content::Screen) {
+        Ok(e) => e,
+        Err(e) => panic!("NVENC did not open: {e}"),
+    };
+    let mut dec = video::Decoder::new().expect("decoder");
+    let mut phase = 0;
+    for rung in ladder.iter().rev().chain(ladder.iter()) {
+        enc.set_rate(rung.bitrate, rung.fps);
+        let budget = rung.bitrate as f64 / rung.fps as f64 / 8.0;
+        let (mut sizes, mut spent) = (Vec::new(), std::time::Duration::ZERO);
+        for _ in 0..30 {
+            let started = std::time::Instant::now();
+            let au = enc.encode(&frame(1920, 1080, phase)).expect("encode");
+            spent += started.elapsed();
+            phase += 1;
+            if au.is_empty() {
+                continue;
+            }
+            dec.decode(&au).expect("decode after a change of rate");
+            sizes.push(au.len());
+        }
+        // The first is the reopen's keyframe, coded to its own rules.
+        let steady = &sizes[1..];
+        let largest = steady.iter().copied().max().unwrap_or(0) as f64;
+        let mean = steady.iter().sum::<usize>() as f64 / steady.len().max(1) as f64;
+        eprintln!(
+            "NVENC {} kbit/s @ {} fps: {} frames, mean {:.1} kB, largest {:.1} kB of a {:.1} kB \
+             budget, keyframe {:.1} kB, {:.2} ms a frame",
+            rung.bitrate / 1000,
+            rung.fps,
+            sizes.len(),
+            mean / 1000.0,
+            largest / 1000.0,
+            budget / 1000.0,
+            sizes.first().copied().unwrap_or(0) as f64 / 1000.0,
+            spent.as_secs_f64() * 1000.0 / 30.0
+        );
+        assert!(sizes.len() >= 28, "{rung:?}: {} of 30 frames", sizes.len());
+        // Held to it where the rate is the relay's business: the 3 Mb/s rung and the two
+        // above, whose sum with the voice has to stay under a member's byte budget there.
+        // (Below, a picture this size has a floor of its own under a starved rate.)
+        if rung.bitrate >= client_core::media::uplink::SCREEN_UNSTEERED.bitrate {
+            assert!(
+                largest <= budget * 1.5,
+                "{rung:?}: a {largest:.0}-byte frame against a {budget:.0}-byte budget"
+            );
+        }
+    }
+}

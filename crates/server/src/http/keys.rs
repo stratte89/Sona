@@ -13,9 +13,9 @@ pub(crate) async fn fetch_bundle(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let t = now();
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.rate.check(&format!("bundle:{key}"), t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    let mut inner = state.lock_inner();
+    if let Err(wait) = inner.rate.admit(&format!("bundle:{key}"), t) {
+        return rate_limited(wait);
     }
     // Disjoint borrows of the directory, the drain floor, and the db field through one
     // guard.
@@ -165,10 +165,10 @@ pub(crate) async fn upload_one_time_keys(
     if IdentityHash::from_hex(&req.identity_hash).is_none() {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Same bucket convention as the rest of the key surface (`bundle:{key}`).
-    if !inner.rate.check(&format!("otk:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    if let Err(wait) = inner.rate.admit(&format!("otk:{key}"), now()) {
+        return rate_limited(wait);
     }
     let Inner { directory, db, .. } = &mut *inner;
     let Some(entry) = directory.get_mut(&req.identity_hash) else {
@@ -227,10 +227,10 @@ pub(crate) async fn one_time_key_count(
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Shares the bundle-surface bucket: both are cheap directory reads by the same actors.
-    if !inner.rate.check(&format!("bundle:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    if let Err(wait) = inner.rate.admit(&format!("bundle:{key}"), now()) {
+        return rate_limited(wait);
     }
     match inner.directory.get(&hash) {
         Some(e) => {

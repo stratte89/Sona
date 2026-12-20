@@ -96,6 +96,19 @@ bash .claude/skills/sona-build/build.sh release   # one version bump, builds deb
 Clients then update via Settings → "Check for updates" (Windows/Android) or
 `apt upgrade` (Linux, self-enrolled by the deb).
 
+**From a second build machine.** The apt archive key exists only on the machine it was
+generated on (`--init`), and never travels — so a laptop that was handed the minisign key
+can build and sign, but cannot publish the apt repository, and must not run `--init`
+(that mints a *new* archive key, which every installed deb would reject). There:
+
+```sh
+./deploy/publish-updates.sh --mirror-only    # signed artifacts -> GitHub release, nothing else
+```
+
+That puts the deb/exe/apk on the GitHub release for manual install and leaves the update
+channel on the previous version, so no client is offered a build whose apt package does
+not exist. Follow it with an ordinary publish from the machine that holds both keys.
+
 ## Verifying it's up
 
 ```sh
@@ -117,6 +130,12 @@ Everything else stays default-deny. The relay's HTTP port `5002` is loopback-onl
 * **Independent auditing.** The co-located auditor is a smoke check only. For real
   split-view detection, run `sona-auditor` on a *different* machine with `SONA_KT_PUBKEY`
   set to the pinned key from step 3. See `docs/DEPLOYMENT.md` → "Being auditable".
+* **A private relay's auditor needs the token too.** With `ACCESS_MODE=token` or `stealth`,
+  put the same token in `/etc/sona/auditor.env` (`SONA_ACCESS_TOKEN=…`, mode 600) and
+  `systemctl restart sona-auditor` — and again whenever the token is rotated. Without it
+  the relay answers 401 and the auditor restarts every 30 s, witnessing nothing. Check
+  with `journalctl -u sona-auditor -n 5`: a healthy one logs `log unchanged: head matches`
+  or `log grew … verified` every five minutes.
 * **QUIC is best-effort.** If `4443/udp` is blocked anywhere on the path, calls silently
   fall back to WebSocket through Caddy — still E2EE, just higher latency on lossy links.
 * **Restores are incidents, not routine.** Restoring the SQLite DB rolls the KT log back;

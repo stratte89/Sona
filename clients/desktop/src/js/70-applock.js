@@ -189,7 +189,7 @@ $('#se-locktimer').onclick = () => {
   const opts = [['Off', null], ['1 minute', 60], ['5 minutes', 300], ['15 minutes', 900], ['1 hour', 3600]];
   const card = openModal(
     `<h3>Lock when idle</h3><p>After this long with no input, Sona locks itself and the
-       keys leave memory.</p>
+       keys leave memory. A call in progress is never cut off: the time counts from its end.</p>
      <div class="modal-list">${opts.map(([l], i) => `<button data-i="${i}">${icon('clock')}${l}</button>`).join('')}</div>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
   card.querySelectorAll('[data-i]').forEach((b) => {
@@ -449,3 +449,90 @@ $('#se-audit').onclick = async () => {
 };
 $('#se-lock').onclick = () => doLock(false);
 
+
+// ── First-run: offer the quick unlocks while the password is still in hand ────────
+// A new account opens with exactly one way in — the long vault password, typed in full
+// on every start. Almost nobody keeps that up, and the settings that fix it sit three
+// screens away behind a second password prompt. So right after the account exists (or
+// this device is linked), while the password the user just typed is still here, offer:
+//   • a PIN — everywhere;
+//   • on a computer, opening with no prompt at all (auto-unlock), where the OS key
+//     store is the gate and the convenience is what people expect of a desktop app.
+// Both are skippable, both stay in Settings → App lock, and the password is dropped the
+// moment the last step closes.
+async function suggestQuickUnlock(password) {
+  if (!password) return;
+  await refreshSec();
+  if (!sec) return;
+  if (!sec.pin_set) await suggestPinStep(password);
+  await refreshSec();
+  if (!IS_ANDROID && sec && sec.device_key_available && !sec.auto_unlock && !sec.bio_enabled) {
+    await suggestAutoUnlockStep(password);
+  }
+  renderAppLock();
+}
+
+function suggestPinStep(password) {
+  return new Promise((resolve) => {
+    const card = openModal(
+      `<h3>Set a PIN</h3>
+       <p>Unlock Sona with a short PIN instead of typing your full password every time.
+          4–8 characters; ${sec.ceremony_min_pin_len}+ also lets it authorize account
+          changes. Five wrong tries and it falls back to the password.</p>
+       <input id="mo-pin1" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="new PIN" />
+       <input id="mo-pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="repeat PIN" />
+       <p class="hint" id="mo-pin-hint"></p>
+       <button class="btn" id="mo-ok">Set PIN</button>
+       <button class="btn btn-ghost btn-sm" id="mo-no">Not now</button>`);
+    const hint = card.querySelector('#mo-pin-hint');
+    const p1 = card.querySelector('#mo-pin1'), p2 = card.querySelector('#mo-pin2');
+    p1.addEventListener('input', async () => {
+      if (!p1.value) { hint.textContent = ''; return; }
+      try {
+        const r = await invoke('pin_strength', { pin: p1.value });
+        hint.textContent = r.acceptable
+          ? (r.ceremony_grade ? 'Good — long enough for account changes too.' : 'OK for unlock; 6+ characters to authorize account changes.')
+          : 'Needs: ' + r.problems.join(', ');
+      } catch (_) {}
+    });
+    const done = () => { closeModal(); resolve(); };
+    const go = async () => {
+      if (!p1.value) return;
+      if (p1.value !== p2.value) return toast('PINs do not match', 'err');
+      const btn = card.querySelector('#mo-ok');
+      busy(btn, true, 'Setting…');
+      try {
+        await invoke('set_pin', { password, pin: p1.value });
+        toast('PIN set', 'ok');
+        done();
+      } catch (e) { busy(btn, false); toast(say(e), 'err'); }
+    };
+    card.querySelector('#mo-ok').onclick = go;
+    p2.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    card.querySelector('#mo-no').onclick = done;
+  });
+}
+
+function suggestAutoUnlockStep(password) {
+  return new Promise((resolve) => {
+    const card = openModal(
+      `<h3>Open without a prompt on this computer?</h3>
+       <p>Sona can unlock itself when it starts, using a key kept in this computer's
+          key store — no password or PIN to type. Anyone who can use your unlocked
+          computer session can then open your chats; the sealed vault still protects a
+          stolen disk or backup.</p>
+       <button class="btn" id="mo-ok">Turn on auto-unlock</button>
+       <button class="btn btn-ghost btn-sm" id="mo-no">Not now</button>`);
+    const done = () => { closeModal(); resolve(); };
+    card.querySelector('#mo-ok').onclick = async () => {
+      const btn = card.querySelector('#mo-ok');
+      busy(btn, true, 'Turning on…');
+      try {
+        await invoke('set_auto_unlock', { password, pin: null, enable: true });
+        toast('Auto-unlock on', 'ok');
+      } catch (e) { toast(say(e), 'err'); }
+      done();
+    };
+    card.querySelector('#mo-no').onclick = done;
+  });
+}

@@ -20,8 +20,25 @@ impl Client {
         username: &str,
     ) -> Result<ResolvedDevices> {
         let (resolved, update) = self.fetch_account_devices(username).await?;
-        history.apply_roster_update(username, &update)?;
+        history.apply_resolved(username, &resolved, &update)?;
         Ok(resolved)
+    }
+    /// [`resolve_account_devices`](Self::resolve_account_devices) for the message paths:
+    /// a resolve made in the last [`crate::ROUTE_REUSE`] is used again (see
+    /// [`fetch_account_devices_reusing`](Client::fetch_account_devices_reusing)). The pin's
+    /// rules apply to it unchanged; one the pin refuses is fetched fresh before anything
+    /// fails.
+    pub(crate) async fn resolve_account_devices_reusing(
+        &self,
+        history: &mut History,
+        username: &str,
+    ) -> Result<ResolvedDevices> {
+        let (resolved, update) = self.fetch_account_devices_reusing(username).await?;
+        if history.apply_resolved(username, &resolved, &update).is_ok() {
+            return Ok(resolved);
+        }
+        self.forget_reused_route(username);
+        self.resolve_account_devices(history, username).await
     }
     /// Prepare a delivery/read receipt addressed to the DEVICE that actually sent us the
     /// message, instead of to the account mailbox.
@@ -90,12 +107,29 @@ impl Client {
         username: &str,
         fallback_key: &str,
     ) -> Result<usize> {
+        let fetched = self.fetch_account_devices(username).await.ok();
+        Ok(self.reset_sessions_fetched(account, history, username, fallback_key, fetched.as_ref()))
+    }
+
+    /// [`reset_sessions_with`](Self::reset_sessions_with) over the roster fetched beforehand
+    /// with no lock held ([`fetch_account_devices`](Self::fetch_account_devices); `None` if
+    /// it could not be): no network. The fetched roster is pinned first, as a resolve would.
+    pub fn reset_sessions_fetched(
+        &self,
+        account: &mut Account,
+        history: &mut History,
+        username: &str,
+        fallback_key: &str,
+        fetched: Option<&(ResolvedDevices, RosterUpdate)>,
+    ) -> usize {
         let mut keys: Vec<String> = Vec::new();
         // Live roster when the network allows; the pin otherwise. Both, deduped, so a
         // roster that drifted mid-rotation can't leave a stale session behind.
-        if let Ok(rec) = self.resolve_account_devices(history, username).await {
-            keys.extend(rec.devices.iter().map(|d| d.identity_key.clone()));
-            keys.push(rec.primary_key);
+        if let Some((rec, update)) = fetched {
+            if history.apply_resolved(username, rec, update).is_ok() {
+                keys.extend(rec.devices.iter().map(|d| d.identity_key.clone()));
+                keys.push(rec.primary_key.clone());
+            }
         }
         if let Some(pin) = history.pinned_roster(username) {
             keys.extend(pin.devices.iter().map(|d| d.identity_key.clone()));
@@ -112,7 +146,7 @@ impl Client {
                 dropped += 1;
             }
         }
-        Ok(dropped)
+        dropped
     }
 
     /// Establish (if absent) a session to a specific device from the bundle at its mailbox,
@@ -209,35 +243,13 @@ impl Client {
         target: usize,
     ) -> Result<usize> {
         let mailbox = self.device_mailbox(username, device_id)?;
-        let status: Value = self
-            .http
-            .get(format!("{}/v1/keys/count/{mailbox}", self.base_url))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
         // Coarse bucket, not an exact count — see `replenish_own_keys` (SP-10).
-        if status["level"].as_str() == Some("plenty") {
+        let need = self.one_time_key_need(&mailbox, target).await?;
+        if need == 0 {
             return Ok(0);
         }
-        // Top up past the relay's watermark, not merely to `target` — a target at or
-        // below the watermark would leave the level "low" and re-upload on every cycle.
-        let need = target.max(status["low_watermark"].as_u64().unwrap_or(0) as usize + 1);
-        let keys = account.ratchet().generate_one_time_keys(need);
-        let msg = protocol_types::one_time_keys_signing_message(&mailbox, &keys);
-        let signature = account.ratchet_ref().sign(&msg);
-        let resp = self
-            .http
-            .post(format!("{}/v1/onetimekeys", self.base_url))
-            .json(&serde_json::json!({
-                "identity_hash": mailbox,
-                "one_time_keys": keys,
-                "signature": signature,
-            }))
-            .send()
-            .await?;
-        crate::ensure_ok(resp).await?;
+        let batch = Self::sign_one_time_keys(account, &mailbox, need);
+        self.upload_one_time_keys(&batch).await?;
         Ok(need)
     }
     /// (New device) Build the QR/link request: a fresh device id, a proof-of-possession

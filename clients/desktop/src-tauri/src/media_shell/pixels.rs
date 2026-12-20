@@ -1,9 +1,13 @@
-//! Packed-pixel → planar I420 conversion, and the decimation every capture path uses
-//! to keep frames inside the encoder's budget. Pure arithmetic over buffers: no
-//! platform APIs, which is what makes it the part of the capture stack that unit tests
-//! can actually reach.
+//! Packed-pixel → planar I420 conversion, and the scaling every capture path uses to
+//! keep frames inside the encoder's budget. Pure arithmetic over buffers: no platform
+//! APIs, which is what makes it the part of the capture stack that unit tests can
+//! actually reach.
 
 use client_core::media::video;
+// The filtered scaler's last two steps, shared with client-core (a group share scales its
+// thumbnails with them): see `client_core::media::scale`.
+pub(super) use client_core::media::scale::scale_i420;
+use client_core::media::scale::{finish, mean2x2, width_scaled};
 
 /// Convert packed RGB-ish pixels to planar I420 with optional integer decimation.
 /// `ro/go/bo` are the channel offsets inside one `step`-byte pixel (so RGB, RGBA and
@@ -58,6 +62,230 @@ pub(crate) fn packed_to_i420(
         height: oh,
         i420,
     })
+}
+
+// ── Screen frames at the width the encoder asks for ─────────────────────────────────
+//
+// The screen used to be shrunk the same way as the camera: by a whole factor, keeping
+// every second (third, ...) pixel of every second row. A 1920-wide screen therefore
+// came in exactly two sizes, 1920 and 960 — asked for 1440 or 1280 it got 960 — and a
+// 2560-wide one got 1280 even at the top of the ladder, where 1920 was asked for. And
+// what it got was aliased: a pixel kept, its neighbour dropped, so a line of text one
+// pixel high is there or not depending on which row it fell on.
+//
+// What is done instead is what any scaler does, in three steps, chosen so that each is
+// cheap and none aliases:
+//
+// 1. Packed → planar, at the source's size or — when the reduction is two to one or
+//    more — at half of it, each pixel the mean of a 2×2 block. Chroma is the mean of
+//    the block of source pixels each sample covers.
+// 2. While what is left is still twice the size or more: halved again, the same way.
+//    (Only for sources over twice the width asked for: 4K and up.)
+// 3. Bilinear for the rest — a reduction of less than two to one, where a two-tap
+//    filter already gives every source pixel a share of some output pixel, and the
+//    result matches a true area filter (measured with swscale on game footage, within
+//    noise). A plain two-tap filter asked for four to one would read one source pixel
+//    in four and alias like the decimation it replaces; that is what the first two
+//    steps are for.
+//
+// Measured on a Ryzen 5 3600, release, one thread, 1920×1080 BGRX: to 1440×810 in
+// about the time the 1:1 conversion takes (4.3 ms against 4.2), and against
+// `ffmpeg -vf scale=…:flags=fast_bilinear` on the same frames, equal or better: +0.2 dB
+// PSNR at 1440 wide, +0.9 at 1280, +2 at 960 (where swscale's "fast" bilinear samples
+// rather than averages). A source at or under the width asked for goes through the
+// conversion above exactly as before: same code, same bytes.
+
+/// Byte order of a 4-byte packed pixel, as the capture APIs hand them over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// B, G, R, X: X11 `ZPixmap` at depth 24 on a little-endian machine.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Bgrx,
+    /// R, G, B, A: `xcap` on Windows and macOS, Android's `ImageReader`.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Rgbx,
+}
+
+impl Order {
+    fn offsets(self) -> (usize, usize, usize) {
+        match self {
+            Order::Bgrx => (2, 1, 0),
+            Order::Rgbx => (0, 1, 2),
+        }
+    }
+}
+
+/// The size a `w`×`h` screen comes out at when `max` is asked for: its *longer* side at
+/// most that, never larger than it is, its own aspect to the nearest even line, both
+/// sides even. 2560×1440 asked for 1920 is 1920×1080; 3440×1440 is 1920×804; 1920×1080
+/// asked for 1440 is 1440×810 — and a portrait 1080×1920 asked for 960 is 540×960, as a
+/// landscape one is 960×540: every rung's width was set for a landscape picture, and
+/// bounding only the width let a portrait one through at three times the pixels.
+pub(crate) fn scaled_size(w: usize, h: usize, max: usize) -> (usize, usize) {
+    if h > w {
+        let (oh, ow) = width_scaled(h, w, max);
+        return (ow, oh);
+    }
+    width_scaled(w, h, max)
+}
+
+/// A screen grab of 4-byte pixels to I420, its longer side at most `max` (see
+/// [`scaled_size`]), filtered. `None` for a buffer too short for `w`×`h` or a result
+/// under 16 pixels on either side (which the encoder would refuse).
+pub(crate) fn screen_to_i420(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    order: Order,
+    max: usize,
+) -> Option<video::Frame> {
+    let (ow, oh) = scaled_size(w, h, max);
+    if ow == w & !1 {
+        // Nothing to scale: the conversion every frame of this size has always had.
+        return packed_to_i420(data, w, h, 4, order.offsets(), 1);
+    }
+    if ow < 16 || oh < 16 || data.len() < w * h * 4 {
+        return None;
+    }
+    // Step 1. (The working planes are kept between frames: this runs on one capture
+    // thread at the frame rate, and a fresh 2–8 MB a frame is measurably slower.)
+    let half = w >= 2 * ow;
+    let (pw, ph) = if half {
+        ((w / 2) & !1, (h / 2) & !1)
+    } else {
+        (w & !1, h & !1)
+    };
+    let (mut y, mut u, mut v) = WORK.with(|work| work.take());
+    y.resize(pw * ph, 0);
+    u.resize(pw * ph / 4, 0);
+    v.resize(pw * ph / 4, 0);
+    let planes = (&mut y[..], &mut u[..], &mut v[..]);
+    match (order, half) {
+        (Order::Bgrx, false) => planar::<2, 1, 0>(data, w, pw, ph, planes),
+        (Order::Rgbx, false) => planar::<0, 1, 2>(data, w, pw, ph, planes),
+        (Order::Bgrx, true) => planar_half::<2, 1, 0>(data, w, pw, ph, planes),
+        (Order::Rgbx, true) => planar_half::<0, 1, 2>(data, w, pw, ph, planes),
+    }
+    let frame = finish([&y, &u, &v], (pw, ph), (ow, oh));
+    WORK.with(|work| work.set((y, u, v)));
+    Some(frame)
+}
+
+thread_local! {
+    /// [`screen_to_i420`]'s working planes, kept for the next frame.
+    static WORK: std::cell::Cell<(Vec<u8>, Vec<u8>, Vec<u8>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// The same luma as [`packed_to_i420`], in 16-bit arithmetic: at most 220 × 255 + 128,
+/// which fits, and lets the compiler do several pixels at a time.
+#[inline(always)]
+fn luma16(r: i16, g: i16, b: i16) -> u8 {
+    ((66 * r as u16 + 129 * g as u16 + 25 * b as u16 + 128) >> 8) as u8 + 16
+}
+
+/// The same chroma as [`packed_to_i420`]: each sum within ±112 × 255 + 128, which fits
+/// 16 bits.
+#[inline(always)]
+fn chroma16(r: i16, g: i16, b: i16) -> (u8, u8) {
+    (
+        (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8,
+        (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8,
+    )
+}
+
+type Planes<'a> = (&'a mut [u8], &'a mut [u8], &'a mut [u8]);
+
+/// Packed → planar at the source's own resolution (the first `pw`×`ph` of it), chroma
+/// the mean of each 2×2 block. `RO`/`GO`/`BO`: the channels' offsets in a pixel.
+fn planar<const RO: usize, const GO: usize, const BO: usize>(
+    data: &[u8],
+    w: usize,
+    pw: usize,
+    ph: usize,
+    (y, u, v): Planes,
+) {
+    // Full-resolution chroma for the two rows of a pair, before it is averaged.
+    let mut rows = [vec![0u8; pw], vec![0u8; pw], vec![0u8; pw], vec![0u8; pw]];
+    let [ua, va, ub, vb] = &mut rows;
+    let pairs = y
+        .chunks_exact_mut(2 * pw)
+        .zip(u.chunks_exact_mut(pw / 2).zip(v.chunks_exact_mut(pw / 2)));
+    for (j, (yy, (uo, vo))) in pairs.take(ph / 2).enumerate() {
+        let (ya, yb) = yy.split_at_mut(pw);
+        let both = [
+            (2 * j, (&mut *ya, &mut *ua, &mut *va)),
+            (2 * j + 1, (&mut *yb, &mut *ub, &mut *vb)),
+        ];
+        for (row, (yr, ur, vr)) in both {
+            let src = data[row * w * 4..][..pw * 4].as_chunks::<4>().0;
+            for (((p, y), u), v) in src
+                .iter()
+                .zip(yr.iter_mut())
+                .zip(ur.iter_mut())
+                .zip(vr.iter_mut())
+            {
+                let (r, g, b) = (p[RO] as i16, p[GO] as i16, p[BO] as i16);
+                *y = luma16(r, g, b);
+                (*u, *v) = chroma16(r, g, b);
+            }
+        }
+        mean2x2(ua, ub, uo);
+        mean2x2(va, vb, vo);
+    }
+}
+
+/// Packed → planar at half the source's resolution (`pw`×`ph`): each pixel the mean of
+/// a 2×2 block of the source, each chroma sample of a 4×4 one.
+fn planar_half<const RO: usize, const GO: usize, const BO: usize>(
+    data: &[u8],
+    w: usize,
+    pw: usize,
+    ph: usize,
+    (y, u, v): Planes,
+) {
+    let mut sums = [vec![0u16; pw], vec![0u16; pw], vec![0u16; pw]];
+    let mut rows = [vec![0u8; pw], vec![0u8; pw], vec![0u8; pw], vec![0u8; pw]];
+    let [ua, va, ub, vb] = &mut rows;
+    let pairs = y
+        .chunks_exact_mut(2 * pw)
+        .zip(u.chunks_exact_mut(pw / 2).zip(v.chunks_exact_mut(pw / 2)));
+    for (j, (yy, (uo, vo))) in pairs.take(ph / 2).enumerate() {
+        let (ya, yb) = yy.split_at_mut(pw);
+        let both = [
+            (4 * j, (&mut *ya, &mut *ua, &mut *va)),
+            (4 * j + 2, (&mut *yb, &mut *ub, &mut *vb)),
+        ];
+        for (row, (yr, ur, vr)) in both {
+            let [rs, gs, bs] = &mut sums;
+            let (s0, s1) = (
+                data[row * w * 4..][..pw * 8].as_chunks::<8>().0,
+                data[(row + 1) * w * 4..][..pw * 8].as_chunks::<8>().0,
+            );
+            for ((((p, q), r), g), b) in s0
+                .iter()
+                .zip(s1)
+                .zip(rs.iter_mut())
+                .zip(gs.iter_mut())
+                .zip(bs.iter_mut())
+            {
+                let sum = |c: usize| p[c] as u16 + p[c + 4] as u16 + q[c] as u16 + q[c + 4] as u16;
+                (*r, *g, *b) = (sum(RO), sum(GO), sum(BO));
+            }
+            let means = rs.iter().zip(gs.iter()).zip(bs.iter());
+            for ((((r, g), b), y), (u, v)) in means
+                .zip(yr.iter_mut())
+                .zip(ur.iter_mut().zip(vr.iter_mut()))
+            {
+                let mean = |s: u16| ((s + 2) >> 2) as i16;
+                let (r, g, b) = (mean(*r), mean(*g), mean(*b));
+                *y = luma16(r, g, b);
+                (*u, *v) = chroma16(r, g, b);
+            }
+        }
+        mean2x2(ua, ub, uo);
+        mean2x2(va, vb, vo);
+    }
 }
 
 /// Rotate a tight I420 frame clockwise by 0/90/180/270 degrees. Android camera sensors
@@ -153,87 +381,4 @@ pub(super) fn shrink_i420(f: &video::Frame, max_w: usize) -> video::Frame {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame(w: usize, h: usize) -> video::Frame {
-        let mut i420 = vec![0u8; w * h * 3 / 2];
-        for (i, b) in i420.iter_mut().enumerate() {
-            *b = (i % 251) as u8; // non-power-of-two modulus: no accidental symmetry
-        }
-        video::Frame {
-            width: w,
-            height: h,
-            i420,
-        }
-    }
-
-    #[test]
-    fn rotate_90_moves_top_row_to_right_column() {
-        let (w, h) = (32, 16);
-        let mut f = frame(w, h);
-        for x in 0..w {
-            f.i420[x] = 255; // paint the top Y row
-        }
-        let r = rotate_i420(f, 90);
-        assert_eq!((r.width, r.height), (h, w));
-        assert!(r.valid());
-        for row in 0..r.height {
-            assert_eq!(r.i420[row * r.width + (r.width - 1)], 255);
-        }
-    }
-
-    #[test]
-    fn four_quarter_turns_are_identity_and_two_are_a_half_turn() {
-        let same = |a: &video::Frame, b: &video::Frame| {
-            a.width == b.width && a.height == b.height && a.i420 == b.i420
-        };
-        let f = frame(32, 16);
-        let two = rotate_i420(rotate_i420(f.clone(), 90), 90);
-        assert!(same(&two, &rotate_i420(f.clone(), 180)));
-        let four = rotate_i420(rotate_i420(two, 90), 90);
-        assert!(same(&four, &f));
-        assert!(same(&rotate_i420(rotate_i420(f.clone(), 270), 90), &f));
-    }
-
-    #[test]
-    fn i420_conversion_shapes_and_decimation() {
-        let (w, h) = (64usize, 48usize);
-        let rgb = vec![200u8; w * h * 3];
-        let f = packed_to_i420(&rgb, w, h, 3, (0, 1, 2), 1).unwrap();
-        assert_eq!((f.width, f.height), (64, 48));
-        assert!(f.valid());
-        let f2 = packed_to_i420(&rgb, w, h, 3, (0, 1, 2), 2).unwrap();
-        assert_eq!((f2.width, f2.height), (32, 24));
-        // Grey input → mid chroma, bright luma.
-        assert!(f.i420[0] > 150);
-        let c = f.i420[w * h];
-        assert!((120..=136).contains(&c));
-        // Undersized buffer refused.
-        assert!(packed_to_i420(&rgb[..10], w, h, 3, (0, 1, 2), 1).is_none());
-    }
-
-    #[test]
-    fn decimation_targets() {
-        assert_eq!(decim_for(640, 960), 1);
-        assert_eq!(decim_for(1920, 960), 2);
-        assert_eq!(decim_for(3840, 1920), 2);
-        assert_eq!(decim_for(1920, 1920), 1);
-    }
-
-    #[test]
-    fn shrink_preserves_shape_and_passthrough() {
-        let f = video::Frame {
-            width: 640,
-            height: 480,
-            i420: vec![90u8; 640 * 480 * 3 / 2],
-        };
-        let s = shrink_i420(&f, 480);
-        assert_eq!((s.width, s.height), (320, 240));
-        assert!(s.valid());
-        assert!(s.i420.iter().all(|&b| b == 90));
-        // Already small enough → untouched copy.
-        let p = shrink_i420(&f, 640);
-        assert_eq!((p.width, p.height), (640, 480));
-    }
-}
+mod tests;

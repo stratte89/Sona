@@ -275,7 +275,11 @@ single-device behavior) until we resolve the roster.
 * Sessions are per-(peer device); stored exactly as today in the vault ratchet state
   (`crypto-core/src/ratchet.rs` needs no change — sessions are keyed by identity key,
   and every device has a distinct one).
-* **Roster refresh:** on each send (the client already KT-re-verifies per send), the
+* **Roster refresh:** on each send (the client KT-re-verifies per send; a verified
+  resolve is reused only while the log's signed tree head is unchanged since it was made —
+  one tree-head read instead of a proof and a roster read per account, so a burst of
+  messages to one contact costs one resolve; a read receipt may reuse one up to 10 s old;
+  anything the client publishes about its own account drops the reuse), the
   sender re-fetches the roster (cheap proof, no OTK consumed), compares against the
   pinned epoch: new device → warn-and-verify UX (same posture as a key change: show
   it, let the user block), removed device → drop its session and stop encrypting to
@@ -489,7 +493,8 @@ tests; wired into the Tauri desktop shell, which compiles):**
   **Link a device** / **Revoke** / **Make primary…** on non-primary devices (the server
   refuses a roster not signed by the KT-bound key regardless). In-flight messages posted
   to a mailbox that moves during the transfer can be lost (same window as any rotation);
-  senders re-verify KT per send, so the window is one round-trip.
+  senders re-verify KT per send (a resolve is reused only while the log is unchanged), so
+  the window is one round-trip.
 
 * **Calls ring all devices, and exactly one of them wins.** The protocol is
   `PROTOCOL.md` § Voice calls; what multi-device adds is the arbitration and the fan:
@@ -528,6 +533,12 @@ tests; wired into the Tauri desktop shell, which compiles):**
     key (`PROTOCOL.md` § Locked call delivery); the caller sends a minimal capsule beside
     every offer and every terminal fan. It is what lets a locked or process-killed phone
     ring, and — the half that matters most here — *stop* ringing when a sibling answers.
+  * **A resume is bound to the device, not the account.** A dropped 1:1 call is resumed
+    silently, and the resumed call turns the user's camera, screen share and microphone
+    back on as they were. The resume offer is fanned like any offer, but it is acted on
+    only by the device that was in the call, and only when it comes from the exact peer
+    device that was in it — not from a sibling of that device (`PROTOCOL.md` § Voice
+    calls, "Silent resume after a drop").
 
 **Hardening pass (post-ship bug sweep):**
 * **Multi-session ratchet** (`crypto-core::ratchet`): each peer identity key now holds up
@@ -562,6 +573,7 @@ tests; wired into the Tauri desktop shell, which compiles):**
 2. **Auditor** semantic roster validation (defense-in-depth) — the append-only + STH
    guarantees already cover roster leaves; a dedicated roster check in `crates/auditor` is
    optional future work.
-3. **Fan-out cost**: every multi-device send re-resolves the contact's and our own roster
-   (a KT proof + a roster GET each). Correct but not yet cached per-contact with a TTL — a
-   latency optimization.
+3. **Fan-out cost**: every multi-device send resolves the contact's and our own roster
+   (a KT proof + a roster GET each), reusing a resolve while the log's tree head is
+   unchanged (one read) — the relay meters KT reads per address, and a burst used to spend
+   that budget four reads per message.

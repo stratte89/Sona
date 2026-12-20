@@ -396,11 +396,14 @@ impl Client {
                 stats.refused_unplaceable += 1;
                 continue;
             };
-            if !capsule.verify(device_id, &key, now) {
+            // `now` is this device's clock and the capsule's deadlines are the relay's
+            // (see `relayclock`): judge freshness on the clock the deadlines are in, then
+            // hand the caller a capsule whose deadlines are in the clock *it* uses.
+            if !capsule.verify(device_id, &key, crate::relayclock::to_relay(now)) {
                 stats.refused_signature += 1;
                 continue;
             }
-            kept.push(capsule);
+            kept.push(capsule.into_local_time());
         }
         Ok((kept, stats))
     }
@@ -427,7 +430,8 @@ impl Client {
             ciphertext: STANDARD_NO_PAD.encode(&capsule),
             kind: protocol_types::PayloadKind::CallCapsule,
             msg_id: random_msg_id(),
-            expires_at: Some(expires_at),
+            // The relay expires envelopes against its own clock; `expires_at` is ours.
+            expires_at: Some(crate::relayclock::to_relay(expires_at)),
             // A decline must stop a ring that is sounding right now: urgent, silent.
             wake: protocol_types::WakeClass::CallControl,
             raw_identifier: None,
@@ -459,7 +463,8 @@ impl Client {
             ciphertext: STANDARD_NO_PAD.encode(&capsule),
             kind: protocol_types::PayloadKind::CallCapsule,
             msg_id: random_msg_id(),
-            expires_at: Some(expires_at),
+            // The relay expires envelopes against its own clock; `expires_at` is ours.
+            expires_at: Some(crate::relayclock::to_relay(expires_at)),
             wake: if ring {
                 protocol_types::WakeClass::Call
             } else {

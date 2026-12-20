@@ -122,16 +122,53 @@ pub fn call_tone(kind: String) -> Result<(), String> {
 /// when there is one. Surfaced so "the share is smooth now" can be checked rather than
 /// assumed, and so a backend that declined says *why* instead of hiding behind the word
 /// "software".
-fn hw_encode_status() -> (&'static str, Option<String>) {
+fn hw_encode_status(toggles: &client_core::media::MediaToggles) -> (&'static str, Option<String>) {
     #[cfg(not(target_os = "android"))]
     {
+        let _ = toggles;
         hwenc::status()
     }
-    // Android encodes on the device's media block via MediaCodec in the Kotlin bridge;
-    // there is no software path there to distinguish it from.
+    // Android has no hardware encoder: the Kotlin bridge hands raw camera and screen frames
+    // to the engine, whose software encoder encodes them (the call is set up with no
+    // encoder factory there). So it is "software" while this phone sends a camera or a
+    // share, and "idle" — nothing asked to encode — otherwise, as on a desktop.
     #[cfg(target_os = "android")]
     {
-        ("hardware", None)
+        android_encode_word(
+            toggles.camera_on.load(std::sync::atomic::Ordering::Relaxed)
+                || toggles.screen_on.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
+/// Android's answer for [`hw_encode_status`]: the software encoder, or nothing yet.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn android_encode_word(sending_video: bool) -> (&'static str, Option<String>) {
+    (if sending_video { "software" } else { "idle" }, None)
+}
+
+#[cfg(test)]
+#[test]
+fn android_never_claims_a_hardware_encoder() {
+    assert_eq!(android_encode_word(true), ("software", None));
+    assert_eq!(android_encode_word(false), ("idle", None));
+}
+
+/// Which way a share's audio is being taken (see `appaudio::status`), and why when it
+/// is not the way this machine starts with — so a tester's screenshot answers "which
+/// path ran".
+///
+/// Windows and Linux, where only the fallback leans on the echo canceller; Android and
+/// macOS show nothing new. Read from state already known, never by asking the sound
+/// server: this is polled.
+fn share_audio_status() -> (&'static str, Option<String>) {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        crate::media_shell::appaudio::status()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        ("", None)
     }
 }
 
@@ -151,22 +188,27 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
     let s = state.inner.lock().await;
     Ok(CallStatusView {
         active: s.call.as_ref().map(|c| {
-            let (encode, encode_why) = hw_encode_status();
+            let (encode, encode_why) = hw_encode_status(&c.media.toggles);
+            let share_audio = share_audio_status();
             serde_json::json!({
                 "username": c.peer_username,
                 "call_id": c.call_id,
                 "outgoing": c.caller,
                 "connected": c.connected.load(Relaxed),
-                "muted": c.toggles.muted.load(Relaxed),
+                // A resumed session the peer has not joined yet: still "reconnecting…".
+                "reconnecting": c.unjoined_resume().is_some(),
+                "muted": c.media.mute.user(),
                 "video_ready": c.video_ready.load(Relaxed),
-                "camera_on": c.toggles.camera_on.load(Relaxed),
-                "screen_on": c.toggles.screen_on.load(Relaxed),
-                "screen_audio_on": c.toggles.screen_audio_on.load(Relaxed),
+                "camera_on": c.media.toggles.camera_on.load(Relaxed),
+                "screen_on": c.media.toggles.screen_on.load(Relaxed),
+                "screen_audio_on": c.media.toggles.screen_audio_on.load(Relaxed),
                 "peer_camera": c.peer_camera.load(Relaxed),
                 "peer_screen": c.peer_screen.load(Relaxed),
                 "screen_audio_available": media_shell::screen_audio_available(),
                 "video_encode": encode,
                 "video_encode_why": encode_why,
+                "share_audio_route": share_audio.0,
+                "share_audio_why": share_audio.1,
                 "transport": c.transport,
             })
         }),
@@ -174,22 +216,57 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
             .incoming
             .as_ref()
             .map(|o| serde_json::json!({ "username": o.username, "call_id": o.call_id })),
+        // Joining an answered call's room is still "connecting" to the page.
         claiming: s
             .claiming
             .as_ref()
+            .or(s.answering.as_ref())
             .map(|pending| serde_json::json!({ "username": pending.offer.username })),
+        // What the call is still sending, as well as who it is with: a page loaded while it
+        // reconnects (a reload, an Activity re-created) has to show the switches the resumed
+        // session will run with, not its defaults.
         reconnecting: s
             .reconnect
             .as_ref()
-            .map(|r| serde_json::json!({ "username": r.peer_username })),
+            .or(s.resuming.as_ref().map(|r| &r.rc))
+            .map(|r| {
+                serde_json::json!({
+                    "username": r.peer_username,
+                    "muted": r.media.mute.user(),
+                    "camera_on": r.media.toggles.camera_on.load(Relaxed),
+                    "screen_on": r.media.toggles.screen_on.load(Relaxed),
+                    "screen_audio_on": r.media.toggles.screen_audio_on.load(Relaxed),
+                })
+            }),
         group_active: s.group_call.as_ref().map(|g| {
             let peers: Vec<String> = g.connected.lock().unwrap().values().cloned().collect();
-            serde_json::json!({
+            let mut active = serde_json::json!({
                 "group_id": g.group_id,
                 "name": g.group_name,
-                "muted": g.muted.load(Relaxed),
+                "muted": g.media.mute.user(),
                 "peers": peers,
-            })
+            });
+            // Getting back into a call that ran without us, nobody heard yet: "joining…"
+            // on a reloaded page, not "ringing…" (`group_rejoin`).
+            if g.rejoin.is_some() && g.connected.lock().unwrap().is_empty() {
+                active["joining"] = true.into();
+            }
+            // Group sharing on: which of them can see a share, and the stage (absent off).
+            if let Some(caps) = crate::call::group_share::member_caps_status(g) {
+                active["caps"] = caps;
+            }
+            if let Some(stage) = crate::call::group_share::stage_status(&s.history, g) {
+                let (encode, encode_why) = hw_encode_status(&g.media.toggles);
+                let share_audio = share_audio_status();
+                active["video_encode"] = encode.into();
+                active["video_encode_why"] = encode_why.into();
+                active["share_audio_route"] = share_audio.0.into();
+                active["share_audio_why"] = share_audio.1.into();
+                if let Some(active) = active.as_object_mut() {
+                    active.extend(stage);
+                }
+            }
+            active
         }),
         group_incoming: s.group_incoming.as_ref().map(|o| {
             serde_json::json!({
@@ -236,7 +313,14 @@ async fn call_start_inner(inner: &Arc<Mutex<Session>>, username: &str) -> Result
     // Off-lock: refresh the callee's verified device roster (so every linked device is
     // rung) and our own (so the terminal self-sync reaches our siblings), then resolve the
     // contact. Preparation below is network-free because of this.
-    warm_call_routes_with_self(inner, &client, username).await;
+    // Alongside it, make sure the reading of the relay's clock is good: the deadlines
+    // stamped below leave this device in relay time, and a stale offset would mistime
+    // every one of them. Normally there is nothing to do; when there is, it rides the
+    // same wait as the roster refresh instead of adding to it.
+    tokio::join!(
+        warm_call_routes_with_self(inner, &client, username),
+        sync_call_clock(&client, std::time::Duration::from_millis(2500)),
+    );
     let contact = resolve_call_contact(inner, &client, username).await?;
 
     let ticket = client_core::call::CallTicket::mint();
@@ -388,6 +472,7 @@ async fn call_start_inner(inner: &Arc<Mutex<Session>>, username: &str) -> Result
         true,
         false, // callee caps unknown until the answer arrives
         ring_fanout,
+        Setup::Start { ring_expires_at },
     )
     .await;
     if let Err(error) = &started {
@@ -471,9 +556,11 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
     let mut s = inner.lock().await;
     let Some(call) = s.call.take() else {
         // Hanging up while "connecting…": we answered and are waiting to hear whether we
-        // won. The user gets out of it here — before this, nothing cleared `claiming`
-        // and the call slot stayed reserved until the vault locked.
-        if let Some(pending) = s.claiming.take() {
+        // won — or won, and are joining the room. The user gets out of it here, with the
+        // same terminal either way — before this, nothing cleared `claiming` and the call
+        // slot stayed reserved until the vault locked; and a hang-up while joining found
+        // nothing at all, and the call came up regardless.
+        if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
             eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
             let client = s.client.clone().ok_or("not configured")?;
             let _ = send_call_terminal_to_device(
@@ -494,37 +581,30 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
             log_call_event(&mut s, &pending.offer.peer_key, "📞 Call ended");
             return s.persist();
         }
-        // Hanging up while "reconnecting…": tell the peer the OLD call is over so
-        // their resume gives up immediately too.
-        if let Some(rc) = s.reconnect.take() {
+        // Hanging up while "reconnecting…" — waiting for the resume or already joining it
+        // (the resumed session then finds the call gone and stands down): tell the peer the
+        // OLD call is over so their resume gives up immediately too.
+        if let Some(rc) = s
+            .reconnect
+            .take()
+            .or_else(|| s.resuming.take().map(|r| r.rc))
+        {
             eng().end_system_call(&rc.ring_handle, telecom::cause::LOCAL);
             let client = s.client.clone().ok_or("not configured")?;
-            if rc.caller {
-                send_call_terminal_everywhere(
-                    &client,
-                    &mut s,
-                    &rc.peer_username,
-                    &rc.peer_key,
-                    &rc.call_instance_id,
-                    &rc.offer_id,
-                    client_core::callstate::CallTerminalReason::CallerCancelled,
-                );
-            } else {
-                let _ = send_call_terminal_to_device(
-                    &client,
-                    &mut s,
-                    &rc.peer_device_key,
-                    &rc.peer_reply_to_mailbox,
-                    &rc.call_instance_id,
-                    &rc.offer_id,
-                    client_core::callstate::CallTerminalReason::DeclinedHere,
-                );
-            }
-            log_call_event(
-                &mut s,
-                &rc.peer_key,
-                &call_end_label("Call", rc.caller, rc.connected_at),
+            // Told until the peer's window closes: either network may be down — often why
+            // the call dropped — and the peer is resuming until it hears (`keep_telling`).
+            let (ended, reason) = (EndedCall::of_reconnect(&rc), hang_up_reason(rc.caller));
+            let sent = tell_peer(&client, &mut s, &ended, reason);
+            keep_telling(
+                inner.clone(),
+                client,
+                ended,
+                reason,
+                sent,
+                rc.deadline,
+                RETELL_EVERY,
             );
+            log_call_end(&mut s, &rc.peer_key, rc.caller, &rc.clock);
             s.persist()?;
         }
         return Ok(());
@@ -534,38 +614,32 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
     // nothing can end, audio focus is never released, and the next `addCall` is refused.
     eng().end_system_call(&call.ring_handle, telecom::cause::LOCAL);
     let client = s.client.clone().ok_or("not configured")?;
-    if call.caller {
-        send_call_terminal_everywhere(
-            &client,
-            &mut s,
-            &call.peer_username,
-            &call.peer_key,
-            &call.call_instance_id,
-            &call.offer_id,
-            client_core::callstate::CallTerminalReason::CallerCancelled,
-        );
-    } else {
-        let _ = send_call_terminal_to_device(
-            &client,
-            &mut s,
-            &call.peer_device_key,
-            &call.peer_reply_to_mailbox,
-            &call.call_instance_id,
-            &call.offer_id,
-            client_core::callstate::CallTerminalReason::DeclinedHere,
+    let (ended, reason) = (EndedCall::of_call(&call), hang_up_reason(call.caller));
+    let sent = tell_peer(&client, &mut s, &ended, reason);
+    // In a resume room the peer has not come to: as while waiting for one, above.
+    if let Some(of) = call.unjoined_resume() {
+        keep_telling(
+            inner.clone(),
+            client,
+            ended,
+            reason,
+            sent,
+            of.deadline,
+            RETELL_EVERY,
         );
     }
-    log_call_event(
-        &mut s,
-        &call.peer_key,
-        &call_end_label(
-            "Call",
-            call.caller,
-            call.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-        ),
-    );
+    log_call_end(&mut s, &call.peer_key, call.caller, &call.clock);
     s.persist()?;
     Ok(())
+}
+
+/// What a hang-up tells the peer: the caller cancelled, the callee declined.
+fn hang_up_reason(caller: bool) -> client_core::callstate::CallTerminalReason {
+    if caller {
+        client_core::callstate::CallTerminalReason::CallerCancelled
+    } else {
+        client_core::callstate::CallTerminalReason::DeclinedHere
+    }
 }
 
 /// The microphones, outputs and cameras this machine offers, plus which are pinned.
@@ -659,132 +733,44 @@ pub fn call_set_noise_suppression(on: bool) {
     android_media::set_voice_noise_suppression(on);
 }
 
+/// Toggle the microphone's echo canceller (default on). Desktop only — see
+/// [`audio::echo`]; on Android the platform's canceller is part of the capture and this
+/// stores a preference nothing reads. Global, like noise suppression: it applies to the
+/// live call at once and to every later one.
+#[tauri::command]
+pub fn call_set_echo_cancellation(on: bool) {
+    audio::ECHO_CANCELLATION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The switches of the 1:1 call in progress — including one whose media leg dropped and
+/// is being resumed, at every step of that (waiting for the resume, joining it): a button
+/// pressed during "reconnecting…" is what the resumed session runs with, rather than an
+/// error and a button that did nothing.
+pub(crate) fn live_media(s: &Session) -> Result<&crate::call::switches::CallMedia, String> {
+    live_call(s)
+        .map(|(_, media)| media)
+        .ok_or_else(|| "no active call".into())
+}
+
+/// The same, with the username of the person the call is with.
+pub(crate) fn live_call(s: &Session) -> Option<(&str, &crate::call::switches::CallMedia)> {
+    s.call
+        .as_ref()
+        .map(|c| (c.peer_username.as_str(), &c.media))
+        .or_else(|| {
+            s.reconnect
+                .as_ref()
+                .or(s.resuming.as_ref().map(|r| &r.rc))
+                .map(|r| (r.peer_username.as_str(), &r.media))
+        })
+}
+
 /// Mute/unmute the microphone. Wire cadence is unchanged (encoded silence goes out),
 /// so mute state is invisible to the relay and the network.
 #[tauri::command]
 pub async fn call_set_muted(state: tauri::State<'_, AppState>, muted: bool) -> Result<(), String> {
     let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    call.toggles
-        .muted
-        .store(muted, std::sync::atomic::Ordering::Relaxed);
+    live_media(&s)?.mute.set_user(muted);
+    crate::callwin::muted(muted); // the call's other window shows it too
     Ok(())
-}
-
-/// Start/stop the camera track. Capture starts only after this is set (the engine
-/// polls the source only while on, and the capture thread releases the device — and
-/// the camera LED — shortly after it's turned off). Unlike mute, a track toggle is
-/// visible to the relay as a bandwidth change; see the media module's threat notes.
-#[tauri::command]
-pub async fn call_set_camera(state: tauri::State<'_, AppState>, on: bool) -> Result<(), String> {
-    let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    call.toggles
-        .camera_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(target_os = "android")]
-    android_media::set_camera_capture(on);
-    Ok(())
-}
-
-/// Start/stop the screen-share track.
-///
-/// `source` names what to share — `{"kind": "screen"|"window", "id": <platform id>}`
-/// from [`screen_sources`]. Absent (and always on Android, where the MediaProjection
-/// covers the whole device) means the primary monitor. Set *before* the toggle so the
-/// capture thread's first frame is already of the right thing: starting on the primary
-/// monitor and switching a frame later would flash whatever is on it to the peer.
-#[tauri::command]
-pub async fn call_set_screen(
-    state: tauri::State<'_, AppState>,
-    on: bool,
-    source: Option<ScreenSourcePick>,
-) -> Result<(), String> {
-    let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    // One screen at a time. Two shares at once is not a feature with an audience: the
-    // stage has one slot for the peer's screen, both uplinks pay a video-class bitrate,
-    // and neither person can tell whose screen the other is looking at. Cameras are
-    // different — several make sense at once and always have.
-    //
-    // Enforced here and not only in the UI because the UI can only disable a button it
-    // has already been told to disable: the peer's TrackOn arrives over the network, so
-    // two people pressing share within the same round trip both see an enabled button.
-    // This check is the one that actually holds.
-    if on && call.peer_screen.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("Only one person can share a screen at a time".into());
-    }
-    if on {
-        media_shell::set_screen_target(match source {
-            Some(p) if p.kind == "screen" => media_shell::ScreenTarget::Screen(p.id),
-            Some(p) if p.kind == "window" => media_shell::ScreenTarget::Window(p.id),
-            _ => media_shell::ScreenTarget::Primary,
-        });
-    }
-    call.toggles
-        .screen_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
-    // The UI applies its share-system-audio preference via `call_set_screen_audio`
-    // right after enabling the share; here only the stop side is owned — sharing
-    // system audio without a screen share is not a thing.
-    if !on {
-        call.toggles
-            .screen_audio_on
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-    #[cfg(target_os = "android")]
-    {
-        // Reset the bridge's audio intent with the projection so a stale "wanted"
-        // can't attach AudioPlaybackCapture to the next share uninvited.
-        if !on {
-            android_media::set_screen_audio_capture(false);
-        }
-        android_media::set_screen_capture(on);
-    }
-    Ok(())
-}
-
-/// Toggle system-audio alongside an active screen share. No-ops (returns an error the
-/// UI shows) when this platform has no loopback/monitor source.
-#[tauri::command]
-pub async fn call_set_screen_audio(
-    state: tauri::State<'_, AppState>,
-    on: bool,
-) -> Result<(), String> {
-    let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    if on && !media_shell::screen_audio_available() {
-        return Err("system audio capture is not available on this platform".into());
-    }
-    call.toggles
-        .screen_audio_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(target_os = "android")]
-    android_media::set_screen_audio_capture(on);
-    Ok(())
-}
-
-/// The UI (re)binds the channel decoded peer video frames are streamed over.
-/// Message layout: `track(1) || w(2 BE) || h(2 BE) || I420` (w=h=0 ⇒ track off).
-#[tauri::command]
-pub async fn call_media_channel(
-    channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
-) -> Result<(), String> {
-    *eng().media_ui.lock().map_err(|_| "poisoned")? = Some(channel);
-    // A fresh channel owes nothing: whatever the previous webview had in hand is never
-    // going to be acknowledged, and holding those slots would stall video for the call.
-    media_shell::frames::reset();
-    Ok(())
-}
-
-/// The webview has painted a peer frame and is ready for another.
-///
-/// This is the whole of the flow control on the frame path, and it has to exist: Tauri's
-/// channel is fire-and-forget and parks large payloads in an unbounded map, so without an
-/// acknowledgement there is no way to know the webview is falling behind — and at 3.1 MB
-/// per 1080p frame, twenty times a second, "falling behind" stops being slow and starts
-/// being a dead process.
-#[tauri::command]
-pub fn call_frame_ack(track: u8) {
-    media_shell::frames::release(track);
 }

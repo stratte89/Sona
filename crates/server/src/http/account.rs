@@ -41,9 +41,9 @@ pub(crate) async fn register(
         return (StatusCode::BAD_REQUEST, "entry timestamp in the future").into_response();
     }
 
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.auth_rate.check(&format!("register:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    let mut inner = state.lock_inner();
+    if let Err(wait) = inner.auth_rate.admit(&format!("register:{key}"), now()) {
+        return rate_limited(wait);
     }
     // Permanent-growth backstop on top of the per-minute limiter (SP-11): every accepted
     // leaf is replayed and re-verified at every boot, so a per-minute rate cannot bound
@@ -238,91 +238,108 @@ pub(crate) async fn delete_account(
     let msg =
         protocol_types::account_delete_signing_message(&req.hash, &req.alias_hashes, &req.nonce);
 
-    let mut inner = state.inner.lock().unwrap();
-    // Same strict budget as the other account-shaped endpoints.
-    if !inner.auth_rate.check(&format!("delete:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
-    }
-    if let Err(err) = super::push::consume_and_verify(
-        &mut inner,
-        &req.hash,
-        &req.nonce,
-        &msg,
-        &req.signature,
-        now(),
-    ) {
-        return err.into_response();
-    }
-    // The signer's key, captured before anything is removed — the alias ownership check
-    // compares against it.
-    let account_signing_key = match inner.directory.get(&req.hash) {
-        Some(e) => e.signing_key.clone(),
-        None => return (StatusCode::NOT_FOUND, "no such identity").into_response(),
-    };
-
-    // Everything this signature is allowed to take down:
-    // the account mailbox, its device mailboxes (from the latest published roster),
-    // and each claimed alias whose directory record carries the same signing key.
-    let mut mailboxes = vec![req.hash.clone()];
-    // Every device's message mailbox AND its call-control mailbox: the latter has its own
-    // directory record (keyed by the call-control key), so deleting the account must take
-    // it down too — the primary's included.
-    if let Some(mb) = protocol_types::call_mailbox_hash(&req.hash, kt_log::PRIMARY_DEVICE_ID) {
-        mailboxes.push(mb.as_str().to_string());
-    }
-    if let Some(roster) = inner.kt.latest_roster_for(&req.hash) {
-        for d in &roster.devices {
-            if let Some(mb) = protocol_types::call_mailbox_hash(&req.hash, &d.device_id) {
-                mailboxes.push(mb.as_str().to_string());
-            }
-            if d.device_id == kt_log::PRIMARY_DEVICE_ID {
-                continue;
-            }
-            if let Some(mb) = protocol_types::device_mailbox_hash(&req.hash, &d.device_id) {
-                mailboxes.push(mb.as_str().to_string());
-            }
+    let swept = {
+        let mut inner = state.lock_inner();
+        // Same strict budget as the other account-shaped endpoints.
+        if let Err(wait) = inner.auth_rate.admit(&format!("delete:{key}"), now()) {
+            return rate_limited(wait);
         }
-    }
-    for alias in &req.alias_hashes {
-        let owned = inner
-            .directory
-            .get(alias)
-            .is_some_and(|e| e.signing_key == account_signing_key);
-        if owned {
-            mailboxes.push(alias.clone());
+        if let Err(err) = super::push::consume_and_verify(
+            &mut inner,
+            &req.hash,
+            &req.nonce,
+            &msg,
+            &req.signature,
+            now(),
+        ) {
+            return err.into_response();
         }
-    }
+        // The signer's key, captured before anything is removed — the alias ownership check
+        // compares against it.
+        let account_signing_key = match inner.directory.get(&req.hash) {
+            Some(e) => e.signing_key.clone(),
+            None => return (StatusCode::NOT_FOUND, "no such identity").into_response(),
+        };
 
-    let Inner {
-        directory,
-        store,
-        live,
-        push,
-        call_keys,
-        db,
-        ..
-    } = &mut *inner;
-    for mb in &mailboxes {
-        directory.remove(mb);
-        push.remove(mb);
-        call_keys.remove(mb);
-        store.purge(mb);
-        // Live sockets get the terminal frame first (so a connected device lands on
-        // its lockout screen instead of a silent reconnect loop), then the channel
-        // drops, which closes the socket.
-        if let Some(senders) = live.remove(mb) {
-            if let Ok(frame) = serde_json::to_string(&ServerFrame::Revoked) {
-                for s in senders {
-                    let _ = s.send(frame.clone());
+        // Everything this signature is allowed to take down:
+        // the account mailbox, its device mailboxes (from the latest published roster),
+        // and each claimed alias whose directory record carries the same signing key.
+        let mut mailboxes = vec![req.hash.clone()];
+        // Every device's message mailbox AND its call-control mailbox: the latter has its own
+        // directory record (keyed by the call-control key), so deleting the account must take
+        // it down too — the primary's included.
+        if let Some(mb) = protocol_types::call_mailbox_hash(&req.hash, kt_log::PRIMARY_DEVICE_ID) {
+            mailboxes.push(mb.as_str().to_string());
+        }
+        if let Some(roster) = inner.kt.latest_roster_for(&req.hash) {
+            for d in &roster.devices {
+                if let Some(mb) = protocol_types::call_mailbox_hash(&req.hash, &d.device_id) {
+                    mailboxes.push(mb.as_str().to_string());
+                }
+                if d.device_id == kt_log::PRIMARY_DEVICE_ID {
+                    continue;
+                }
+                if let Some(mb) = protocol_types::device_mailbox_hash(&req.hash, &d.device_id) {
+                    mailboxes.push(mb.as_str().to_string());
                 }
             }
         }
-        if let Some(db) = db {
-            let _ = db.delete_directory(mb);
-            let _ = db.delete_push(mb);
-            let _ = db.delete_call_key(mb);
-            let _ = db.delete_messages_for(mb);
+        for alias in &req.alias_hashes {
+            let owned = inner
+                .directory
+                .get(alias)
+                .is_some_and(|e| e.signing_key == account_signing_key);
+            if owned {
+                mailboxes.push(alias.clone());
+            }
         }
+
+        let mut swept = Vec::new();
+        let Inner {
+            directory,
+            store,
+            live,
+            push,
+            call_keys,
+            db,
+            ..
+        } = &mut *inner;
+        for mb in &mailboxes {
+            directory.remove(mb);
+            push.remove(mb);
+            call_keys.remove(mb);
+            store.purge(mb);
+            // Live sockets get the terminal frame first (so a connected device lands on
+            // its lockout screen instead of a silent reconnect loop), then the channel
+            // drops, which closes the socket.
+            if let Some(senders) = live.remove(mb) {
+                if let Ok(frame) = serde_json::to_string(&ServerFrame::Revoked) {
+                    for s in senders {
+                        let _ = s.send(frame.clone());
+                    }
+                }
+            }
+            if let Some(db) = db {
+                let _ = db.delete_directory(mb);
+                let _ = db.delete_push(mb);
+                let _ = db.delete_call_key(mb);
+                // Through the queue's writer, behind any insert for this mailbox submitted
+                // before it: an older insert committed after the sweep would bring a row back.
+                let sweep = db.submit(
+                    vec![crate::db::queue::Op::DeleteMailbox(mb.clone())],
+                    None,
+                    true,
+                );
+                swept.push(sweep);
+            }
+        }
+        swept
+    };
+    // Answered once the sweeps are committed. A sweep that failed (a failing disk; already
+    // reported) does not turn the answer into an error: the account is gone from memory and
+    // a retry would find nothing to delete — as through 0.1.71, which ignored it too.
+    for sweep in swept {
+        let _ = sweep.wait().await;
     }
     StatusCode::OK.into_response()
 }
@@ -351,11 +368,11 @@ pub(crate) async fn challenge(
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let nonce = {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         // Rate-limit challenge issuance per client so `/challenge` can't be used to grow
         // the nonce map (backstopped by expiry pruning + cap in `ChallengeStore`) (M-3).
-        if !inner.auth_rate.check(&format!("challenge:{key}"), now()) {
-            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+        if let Err(wait) = inner.auth_rate.admit(&format!("challenge:{key}"), now()) {
+            return rate_limited(wait);
         }
         inner.challenges.issue(&q.hash, now())
     };

@@ -67,12 +67,11 @@ impl SignedTreeHead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     #[test]
     fn sth_verifies_under_its_signer_only() {
-        let sk = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
+        let other = SigningKey::from_bytes(&rand::random());
         let root = [9u8; 32];
         let sth = SignedTreeHead::create(5, &root, 1234, &sk);
         assert!(sth.verify(&sk.verifying_key()));
@@ -81,7 +80,7 @@ mod tests {
 
     #[test]
     fn tampered_size_or_root_fails() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let mut sth = SignedTreeHead::create(5, &[9u8; 32], 1234, &sk);
         sth.tree_size = 6;
         assert!(!sth.verify(&sk.verifying_key()));
@@ -89,5 +88,30 @@ mod tests {
         let mut sth2 = SignedTreeHead::create(5, &[9u8; 32], 1234, &sk);
         sth2.root_b64 = b64e(&[7u8; 32]);
         assert!(!sth2.verify(&sk.verifying_key()));
+    }
+
+    /// RFC 8032 §7.1 test 1. Every signature in the log — tree heads, entries, rosters —
+    /// was made by some version of the Ed25519 library and has to verify under whichever
+    /// version a client runs today. A known answer pins that across library upgrades: a
+    /// bump that changed the bytes a key signs, or what a verifier accepts, fails here
+    /// rather than as "the relay's log no longer verifies" in the field.
+    #[test]
+    fn signatures_match_the_rfc_8032_known_answer() {
+        let seed: [u8; 32] =
+            hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let sk = SigningKey::from_bytes(&seed);
+        assert_eq!(
+            hex::encode(sk.verifying_key().to_bytes()),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        let sig = sk.sign(b"");
+        assert_eq!(
+            hex::encode(sig.to_bytes()),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        assert!(sk.verifying_key().verify_strict(b"", &sig).is_ok());
     }
 }

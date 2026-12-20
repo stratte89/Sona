@@ -260,16 +260,38 @@ fn expiry_and_clock_skew_boundaries_are_exact() {
         CallRegistry::default().receive_offer(&id(1), &id(2), 100, 145, 145, 0),
         OfferDecision::Expired
     );
+    // An offer stamped up to the allowance ahead of this device's clock still rings;
+    // one second further is malformed. Stated against the constants so the boundary
+    // stays exact whatever the allowance is.
+    let (ring, ttl, skew) = (
+        CALL_RING_TIMEOUT_SECS,
+        CALL_SIGNAL_TTL_SECS,
+        CALL_CLOCK_SKEW_SECS,
+    );
     assert_eq!(
-        CallRegistry::default().receive_offer(&id(1), &id(2), 105, 150, 100, 0),
+        CallRegistry::default().receive_offer(
+            &id(1),
+            &id(2),
+            100 + skew,
+            100 + skew + ring,
+            100,
+            0
+        ),
         OfferDecision::Ring
     );
     assert_eq!(
-        CallRegistry::default().receive_offer(&id(1), &id(2), 106, 151, 100, 0),
+        CallRegistry::default().receive_offer(
+            &id(1),
+            &id(2),
+            100 + skew + 1,
+            100 + skew + 1 + ring,
+            100,
+            0
+        ),
         OfferDecision::Invalid
     );
-    assert!(!valid_control_expiry(95, 100));
-    assert!(valid_control_expiry(96, 100));
-    assert!(valid_control_expiry(165, 100));
-    assert!(!valid_control_expiry(166, 100));
+    assert!(!valid_control_expiry(100 - skew, 100));
+    assert!(valid_control_expiry(100 - skew + 1, 100));
+    assert!(valid_control_expiry(100 + ttl + skew, 100));
+    assert!(!valid_control_expiry(100 + ttl + skew + 1, 100));
 }

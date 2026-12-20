@@ -18,10 +18,13 @@ impl Client {
         access_token: Option<&str>,
         proxy: Option<&str>,
     ) -> Result<String> {
-        let proxy = normalize_proxy(proxy.map(str::to_string));
+        // Same rule as every other connection: an onion relay is reached through Tor
+        // or not at all, including this very first request.
+        let proxy = crate::effective_proxy(base_url, proxy.map(str::to_string));
         let v: Value = build_http(
             access_token.filter(|t| !t.trim().is_empty()),
             proxy.as_deref(),
+            crate::http::Traffic::Ordinary,
         )
         .get(format!("{base_url}/v1/kt/pubkey"))
         .send()
@@ -49,6 +52,36 @@ impl Client {
             return Err(ClientError::KtVerification(KtCheck::BadTreeHead));
         }
         Ok(sth)
+    }
+
+    /// Read the relay's clock, so call deadlines can be spoken in a time both ends of a
+    /// call share (see [`crate::relayclock`]). Returns `relay - local` in whole seconds.
+    ///
+    /// The reading is the timestamp of a freshly signed tree head: the relay stamps one
+    /// with its current time on every request, and it is verified against the pinned log
+    /// key before it is believed, so this is the relay's own statement of the time rather
+    /// than a header any hop could have rewritten.
+    pub async fn sync_relay_clock(&self) -> Result<i64> {
+        let clock = crate::relayclock::global();
+        let sent = crate::relayclock::Reading::now();
+        let head = self.fetch_tree_head().await?;
+        clock.observe(head.timestamp, sent, crate::relayclock::Reading::now());
+        Ok(clock.offset_secs())
+    }
+
+    /// [`sync_relay_clock`](Self::sync_relay_clock), but only when the reading in hand
+    /// is missing, old, or suspect — and never for longer than `budget`, and never more
+    /// than one attempt in a short while. Cheap enough to call before anything that
+    /// depends on a call deadline; returns whether a usable reading is in hand afterwards.
+    ///
+    /// A relay whose clock cannot be read leaves things exactly as they were: deadlines
+    /// are compared on the raw local clock, as they always used to be.
+    pub async fn ensure_relay_clock(&self, budget: std::time::Duration) -> bool {
+        let clock = crate::relayclock::global();
+        if clock.needs_sync() && clock.begin_attempt() {
+            let _ = tokio::time::timeout(budget, self.sync_relay_clock()).await;
+        }
+        !clock.needs_sync()
     }
 
     async fn fetch_consistency(&self, from: u64) -> Result<(String, SignedTreeHead)> {
@@ -120,10 +153,28 @@ impl Client {
     /// (signed tree head + inclusion proof + username binding). Trusts nothing the
     /// server said that isn't proven.
     pub(crate) async fn fetch_verified_entry(&self, hash: &str) -> Result<KtEntry> {
+        self.fetch_verified_entry_with(hash, false).await
+    }
+
+    /// [`fetch_verified_entry`](Self::fetch_verified_entry); `patient` waits out the
+    /// relay's rate refusals (see `patience`).
+    pub(crate) async fn fetch_verified_entry_with(
+        &self,
+        hash: &str,
+        patient: bool,
+    ) -> Result<KtEntry> {
+        Ok(self.fetch_verified_entry_headed(hash, patient).await?.0)
+    }
+
+    /// [`fetch_verified_entry_with`](Self::fetch_verified_entry_with), with the verified tree
+    /// head it was proved against.
+    pub(crate) async fn fetch_verified_entry_headed(
+        &self,
+        hash: &str,
+        patient: bool,
+    ) -> Result<(KtEntry, SignedTreeHead)> {
         let resp = self
-            .http
-            .get(format!("{}/v1/kt/proof/{hash}", self.base_url))
-            .send()
+            .kt_get(&format!("{}/v1/kt/proof/{hash}", self.base_url), patient)
             .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(ClientError::UserNotFound);
@@ -138,7 +189,23 @@ impl Client {
         if proof.entry.username_hash != hash {
             return Err(ClientError::KtVerification(KtCheck::WrongUsername));
         }
-        Ok(proof.entry)
+        Ok((proof.entry, proof.sth))
+    }
+
+    /// Does the relay's log hold a binding for `hash` at all? `false` only when it answers
+    /// that it has none (404) — the one case an unlock acts on (re-registering a name a
+    /// relay lost). Verifies nothing: [`audit_own_key`](Self::audit_own_key) does that.
+    pub async fn binding_published(&self, hash: &str) -> Result<bool> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/kt/proof/{hash}", self.base_url))
+            .send()
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        resp.error_for_status()?;
+        Ok(true)
     }
 
     /// Audit our OWN identity in the Key Transparency log: confirm the log still binds our

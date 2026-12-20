@@ -13,11 +13,52 @@ impl Client {
         reply: Option<ReplyRef>,
         forwarded: bool,
     ) -> Result<Fanout> {
+        self.text_fanout(None, account, history, contact, text, reply, forwarded)
+            .await
+    }
+    /// [`prepare_text_fanout`](Self::prepare_text_fanout) over rosters fetched beforehand
+    /// ([`fetch_fan_routes`](Self::fetch_fan_routes)), with every device session already
+    /// open: no network at all, so a shell can seal under its lock and wait on the relay
+    /// only without it. Fails if a device has no session yet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_text_fanout_routed(
+        &self,
+        routes: &FanRoutes,
+        account: &mut Account,
+        history: &mut History,
+        contact: &Contact,
+        text: &str,
+        reply: Option<ReplyRef>,
+        forwarded: bool,
+    ) -> Result<Fanout> {
+        routed(self.text_fanout(
+            Some(routes),
+            account,
+            history,
+            contact,
+            text,
+            reply,
+            forwarded,
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn text_fanout(
+        &self,
+        routes: Option<&FanRoutes>,
+        account: &mut Account,
+        history: &mut History,
+        contact: &Contact,
+        text: &str,
+        reply: Option<ReplyRef>,
+        forwarded: bool,
+    ) -> Result<Fanout> {
         let my_username = account.account_id().to_string();
         let ts = now();
         // Carry the conversation's timer INSIDE every copy (Some(0) = off), so a copy
         // that outruns the Timer control message still expires exactly on time.
         let expire = Some(history.timer(&contact.identity_key).unwrap_or(0));
+        // Where it goes in the thread, for our other devices: after what is last here now.
+        let after = history.anchor_for(&contact.identity_key, None);
         let recipient_payload = ChatPayload::Text {
             body: text.to_string(),
             ts,
@@ -36,8 +77,10 @@ impl Client {
                 reply: reply.clone(),
                 expire_secs: expire,
                 fwd: forwarded,
+                after: after.clone(),
             };
         self.prepare_fanout(
+            routes,
             account,
             history,
             contact,
@@ -59,6 +102,7 @@ impl Client {
     ) -> Result<Fanout> {
         let my_username = account.account_id().to_string();
         let expire = Some(history.timer(&contact.identity_key).unwrap_or(0));
+        let after = history.anchor_for(&contact.identity_key, None);
         let recipient_payload = ChatPayload::File {
             attachment: attachment.clone(),
             from: my_username,
@@ -74,8 +118,10 @@ impl Client {
                 attachment: att.clone(),
                 expire_secs: expire,
                 fwd: forwarded,
+                after: after.clone(),
             };
         self.prepare_fanout(
+            None,
             account,
             history,
             contact,
@@ -94,6 +140,30 @@ impl Client {
         contact: &Contact,
         ids: Vec<String>,
     ) -> Result<Option<Fanout>> {
+        self.receipt_fanout(None, account, history, contact, ids)
+            .await
+    }
+    /// [`prepare_receipt_fanout`](Self::prepare_receipt_fanout) over rosters fetched
+    /// beforehand, with no network (see
+    /// [`prepare_text_fanout_routed`](Self::prepare_text_fanout_routed)).
+    pub fn prepare_receipt_fanout_routed(
+        &self,
+        routes: &FanRoutes,
+        account: &mut Account,
+        history: &mut History,
+        contact: &Contact,
+        ids: Vec<String>,
+    ) -> Result<Option<Fanout>> {
+        routed(self.receipt_fanout(Some(routes), account, history, contact, ids))
+    }
+    async fn receipt_fanout(
+        &self,
+        routes: Option<&FanRoutes>,
+        account: &mut Account,
+        history: &mut History,
+        contact: &Contact,
+        ids: Vec<String>,
+    ) -> Result<Option<Fanout>> {
         if ids.is_empty() {
             return Ok(None);
         }
@@ -107,6 +177,7 @@ impl Client {
             ids: peer_ids.clone(),
         };
         self.prepare_fanout(
+            routes,
             account,
             history,
             contact,
@@ -142,6 +213,7 @@ impl Client {
                 add,
             };
         self.prepare_fanout(
+            None,
             account,
             history,
             contact,
@@ -171,6 +243,7 @@ impl Client {
             pin,
         };
         self.prepare_fanout(
+            None,
             account,
             history,
             contact,
@@ -197,6 +270,7 @@ impl Client {
             secs,
         };
         self.prepare_fanout(
+            None,
             account,
             history,
             contact,
@@ -302,8 +376,10 @@ impl Client {
     /// envelope id is the relay's dedup token and the recipient of this message learns the
     /// shared one (SP-06).
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_fanout(
         &self,
+        routes: Option<&FanRoutes>,
         account: &mut Account,
         history: &mut History,
         contact: &Contact,
@@ -312,10 +388,16 @@ impl Client {
         sent_at: Option<u64>,
     ) -> Result<Fanout> {
         let my_username = account.account_id().to_string();
-        let rec = self
-            .resolve_account_devices(history, &contact.username)
-            .await?;
-        let me = self.resolve_account_devices(history, &my_username).await?;
+        let (rec, me) = match routes {
+            // Fetched beforehand: pinned now, against the live history (anti-rollback).
+            Some(routes) => routes.apply(history, &contact.username, &my_username)?,
+            None => (
+                self.resolve_account_devices_reusing(history, &contact.username)
+                    .await?,
+                self.resolve_account_devices_reusing(history, &my_username)
+                    .await?,
+            ),
+        };
         history.set_self_primary_key(&me.primary_key);
 
         let msg_id = random_msg_id();
@@ -334,7 +416,7 @@ impl Client {
                 .ok_or_else(|| ClientError::Protocol("bad device mailbox".into()))?
                 .as_str()
                 .to_string();
-            self.ensure_device_session(account, &mailbox, &d.identity_key)
+            self.device_session(routes, account, &mailbox, &d.identity_key)
                 .await?;
             immediate.push(seal_payload_to(
                 account,
@@ -359,7 +441,7 @@ impl Client {
                     .ok_or_else(|| ClientError::Protocol("bad device mailbox".into()))?
                     .as_str()
                     .to_string();
-                self.ensure_device_session(account, &mailbox, &d.identity_key)
+                self.device_session(routes, account, &mailbox, &d.identity_key)
                     .await?;
                 // The payload carries the SHARED logical id — that is what every device
                 // dedups and threads on, and it must not change.
@@ -457,6 +539,31 @@ impl Client {
         reply: Option<crate::ReplyRef>,
         forwarded: bool,
     ) -> Result<(String, u64)> {
+        let (msg_id, ts, members, own) = self
+            .prepare_group_text_fanout(account, history, group, body, reply, forwarded)
+            .await?;
+        for env in &members {
+            self.post_envelope(env).await?;
+        }
+        // Ours behind what the outbox holds for our devices (see `own_copies_in_order`).
+        for env in &self.own_copies_in_order(history, own, 0).0 {
+            self.post_envelope(env).await?;
+        }
+        Ok((msg_id, ts))
+    }
+    /// [`send_group_multi`](Self::send_group_multi) without posting: the shared id, the
+    /// send time, the sealed copies for the members' devices and those for our own other
+    /// devices — for a caller that posts them with no lock held, ours only once the
+    /// members' are in (so no device of ours shows as sent what the group never got).
+    pub async fn prepare_group_text_fanout(
+        &self,
+        account: &mut Account,
+        history: &mut History,
+        group: &crate::Group,
+        body: &str,
+        reply: Option<crate::ReplyRef>,
+        forwarded: bool,
+    ) -> Result<(String, u64, Vec<Envelope>, Vec<Envelope>)> {
         let ts = now();
         // Carried group timer (Some(0) = off) — same anti-race rule as 1:1 messages.
         let payload = ChatPayload::GroupText {
@@ -466,11 +573,13 @@ impl Client {
             expire_secs: Some(history.group_timer(&group.id).unwrap_or(0)),
             reply,
             fwd: forwarded,
+            after: None,
         };
-        let msg_id = self
-            .fan_group_payload(account, history, group, &payload)
+        let own = with_after(&payload, history.group_anchor_for(&group.id, None));
+        let (msg_id, members, own) = self
+            .seal_group_payloads(account, history, group, &payload, &own)
             .await?;
-        Ok((msg_id, ts))
+        Ok((msg_id, ts, members, own))
     }
     /// Fan a group-message edit to every device of every member and our own other
     /// devices (recipients enforce ownership by stored-sender match).
@@ -585,6 +694,8 @@ impl Client {
             reply,
             expire_secs,
             fwd: forwarded,
+            // The note is already recorded here: it followed whatever is above it.
+            after: history.anchor_for(crate::NOTE_TO_SELF_PEER, Some(msg_id)),
         };
         self.prepare_self_only(account, history, &payload, msg_id)
             .await
@@ -621,6 +732,7 @@ impl Client {
             attachment,
             expire_secs: Some(history.timer(crate::NOTE_TO_SELF_PEER).unwrap_or(0)),
             fwd: forwarded,
+            after: history.anchor_for(crate::NOTE_TO_SELF_PEER, Some(msg_id)),
         };
         self.prepare_self_only(account, history, &payload, msg_id)
             .await
@@ -635,7 +747,9 @@ impl Client {
         msg_id: &str,
     ) -> Result<Vec<Envelope>> {
         let my_username = account.account_id().to_string();
-        let me = self.resolve_account_devices(history, &my_username).await?;
+        let me = self
+            .resolve_account_devices_reusing(history, &my_username)
+            .await?;
         history.set_self_primary_key(&me.primary_key);
         let my_hash = IdentityHash::from_identifier(&my_username)
             .as_str()
@@ -703,9 +817,11 @@ impl Client {
             ts,
             expire_secs: Some(history.group_timer(&group.id).unwrap_or(0)),
             fwd: forwarded,
+            after: None,
         };
+        let own = with_after(&payload, history.group_anchor_for(&group.id, None));
         let msg_id = self
-            .fan_group_payload(account, history, group, &payload)
+            .fan_group_payloads(account, history, group, &payload, &own)
             .await?;
         Ok((msg_id, ts))
     }
@@ -737,8 +853,46 @@ impl Client {
         group: &crate::Group,
         payload: &ChatPayload,
     ) -> Result<String> {
+        self.fan_group_payloads(account, history, group, payload, payload)
+            .await
+    }
+    /// [`fan_group_payload`](Self::fan_group_payload) with a different payload for our
+    /// own other devices (`own`: what only they may see — where the message goes in the
+    /// thread).
+    async fn fan_group_payloads(
+        &self,
+        account: &mut Account,
+        history: &mut History,
+        group: &crate::Group,
+        payload: &ChatPayload,
+        own: &ChatPayload,
+    ) -> Result<String> {
+        let (msg_id, members, own) = self
+            .seal_group_payloads(account, history, group, payload, own)
+            .await?;
+        for env in &members {
+            self.post_envelope(env).await?;
+        }
+        // Ours behind what the outbox holds for our devices (see `own_copies_in_order`).
+        for env in &self.own_copies_in_order(history, own, 0).0 {
+            self.post_envelope(env).await?;
+        }
+        Ok(msg_id)
+    }
+    /// The sealing half of [`fan_group_payloads`](Self::fan_group_payloads): the copies for
+    /// the members' devices, and those for our own other devices; nothing posted.
+    async fn seal_group_payloads(
+        &self,
+        account: &mut Account,
+        history: &mut History,
+        group: &crate::Group,
+        payload: &ChatPayload,
+        own: &ChatPayload,
+    ) -> Result<(String, Vec<Envelope>, Vec<Envelope>)> {
         let my_username = account.account_id().to_string();
         let msg_id = random_msg_id();
+        let mut out = Vec::new();
+        let mut mine = Vec::new();
 
         // Every other member's devices.
         let others: Vec<String> = group
@@ -749,7 +903,7 @@ impl Client {
             .collect();
         for member_username in &others {
             let devs = self
-                .resolve_account_devices(history, member_username)
+                .resolve_account_devices_reusing(history, member_username)
                 .await?;
             let hash = IdentityHash::from_identifier(member_username)
                 .as_str()
@@ -758,13 +912,20 @@ impl Client {
                 let mailbox = self.device_mailbox_from_hash(&hash, &d.device_id)?;
                 self.ensure_device_session(account, &mailbox, &d.identity_key)
                     .await?;
-                let env = seal_payload_to(account, &mailbox, &d.identity_key, payload, &msg_id)?;
-                self.post_envelope(&env).await?;
+                out.push(seal_payload_to(
+                    account,
+                    &mailbox,
+                    &d.identity_key,
+                    payload,
+                    &msg_id,
+                )?);
             }
         }
 
         // Our own other devices (they render it as ours via attribution).
-        let me = self.resolve_account_devices(history, &my_username).await?;
+        let me = self
+            .resolve_account_devices_reusing(history, &my_username)
+            .await?;
         history.set_self_primary_key(&me.primary_key);
         if me.devices.len() > 1 {
             let my_hash = IdentityHash::from_identifier(&my_username)
@@ -778,11 +939,16 @@ impl Client {
                 let mailbox = self.device_mailbox_from_hash(&my_hash, &d.device_id)?;
                 self.ensure_device_session(account, &mailbox, &d.identity_key)
                     .await?;
-                let env = seal_payload_to(account, &mailbox, &d.identity_key, payload, &msg_id)?;
-                self.post_envelope(&env).await?;
+                mine.push(seal_payload_to(
+                    account,
+                    &mailbox,
+                    &d.identity_key,
+                    own,
+                    &msg_id,
+                )?);
             }
         }
-        Ok(msg_id)
+        Ok((msg_id, out, mine))
     }
     /// Sealed copies of one v2 call offer for every other verified device of `contact`.
     /// Every copy reuses the logical IDs and deadlines.
@@ -862,6 +1028,7 @@ impl Client {
             coordinator_device_id: coordinator_device_id.to_string(),
             coordinator_reply_to_mailbox: coordinator_reply_to_mailbox.to_string(),
             resume,
+            caps: crate::groupshare::local_group_caps(),
         };
         self.extra_signal_envelopes(account, history, contact, payload)
     }
@@ -1146,7 +1313,7 @@ impl Client {
         let blob = csync::seal_history(password, &link_secret, &history.export_plaintext())
             .map_err(|e| ClientError::Crypto(e.to_string()))?;
         let resp = self
-            .http
+            .bulk
             .put(format!("{}/v1/sync/{provisioning_id}", self.base_url))
             .body(blob)
             .send()
@@ -1363,4 +1530,14 @@ impl Client {
         History::import_plaintext(&plain)
             .ok_or_else(|| ClientError::Protocol("malformed history".into()))
     }
+}
+
+/// `payload` (a group message or file) as our own other devices get it: naming the message
+/// it followed in this device's thread, so they put it in the same place.
+fn with_after(payload: &ChatPayload, anchor: Option<String>) -> ChatPayload {
+    let mut own = payload.clone();
+    if let ChatPayload::GroupText { after, .. } | ChatPayload::GroupFile { after, .. } = &mut own {
+        *after = anchor;
+    }
+    own
 }

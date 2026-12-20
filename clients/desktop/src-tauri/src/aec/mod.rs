@@ -47,10 +47,16 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod delay;
+mod duck;
 mod suppress;
+mod wide;
 
+pub use duck::Duck;
 pub use suppress::EchoSuppressor;
-use suppress::MAX_LAG_SAMPLES;
+#[cfg(test)]
+pub(crate) use suppress::LATENCY;
+pub use suppress::MAX_LAG_SAMPLES;
+pub use wide::WideScan;
 
 // ── Reference ring (playout mixer → capture side) ───────────────────────────────────
 
@@ -66,9 +72,12 @@ pub enum Pull {
     ReseatBehind,
 }
 
-/// Reference ring capacity in samples (~1.4 s at 48 kHz). Only ever read within
-/// [`MAX_LAG_SAMPLES`] of the write head, so this is pure headroom.
-const RING: usize = 1 << 16;
+/// Reference ring capacity in samples (~5.5 s at 48 kHz).
+///
+/// The suppressor only ever reads within [`MAX_LAG_SAMPLES`] of where its reader stands.
+/// The depth is for [`wide`], which looks seconds back for an echo that is not where the
+/// suppressor expects one — and for the reader, once it has been moved back to meet it.
+const RING: usize = 1 << 18;
 const RING_MASK: u64 = RING as u64 - 1;
 
 /// The playout mixer's output, published for the capture side to subtract.
@@ -105,7 +114,42 @@ pub fn reference() -> &'static Arc<Reference> {
     })
 }
 
+/// A playout stream's hold on the process-wide reference ring: taken when the stream is
+/// built, kept by its audio callback, and — when the stream and its callback are
+/// dropped at the end of the call — the ring is wiped (see [`Reference::forget`]).
+pub struct Claim(u64);
+
+impl Claim {
+    pub fn take() -> Claim {
+        Claim(reference().claim())
+    }
+
+    /// The token every [`Reference::publish`] by this stream must carry.
+    pub fn token(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        reference().forget(self.0);
+    }
+}
+
 impl Reference {
+    /// A ring of its own, unconnected to the process-wide one — for tests that drive a
+    /// publisher and a reader by hand and must not see each other's audio.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Reference {
+        Reference {
+            inner: Mutex::new(RingState {
+                buf: vec![0.0; RING],
+                wpos: 0,
+                owner: 0,
+            }),
+        }
+    }
+
     /// Take over publishing; the returned token must accompany every write. Older
     /// holders' writes are dropped from here on.
     pub fn claim(&self) -> u64 {
@@ -115,6 +159,20 @@ impl Reference {
         };
         s.owner += 1;
         s.owner
+    }
+
+    /// Wipe what has been published, if `token` still owns the ring. The ring outlives
+    /// every call — it is process-wide — and what is in it is the last few seconds of
+    /// what the far end said, decrypted. That has no business staying in memory after
+    /// the call that carried it has ended.
+    pub fn forget(&self, token: u64) {
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        if s.owner == token {
+            s.buf.fill(0.0);
+        }
     }
 
     /// Append the mixer's 48 kHz mono output. Called from the playout audio callback:
@@ -177,6 +235,11 @@ impl Reference {
 #[derive(Default)]
 pub struct RefReader {
     cursor: Option<u64>,
+    /// How far behind the write head this reader has deliberately been moved, because
+    /// the echo was found that much further back than the suppressor can search (see
+    /// [`RefReader::shift_back`]). Kept across re-seats: it is a property of the sound
+    /// path, and the path has not changed because a frame was dropped.
+    behind: u64,
 }
 
 impl RefReader {
@@ -203,6 +266,31 @@ impl RefReader {
         matches!(self.pull_detail(r, out), Pull::Aligned)
     }
 
+    /// The reference index this reader has reached: the one that lines up with the
+    /// newest captured sample. Zero before the first pull.
+    pub fn position(&self) -> u64 {
+        self.cursor.unwrap_or(0)
+    }
+
+    /// Read `samples` further back from here on.
+    ///
+    /// For an echo that [`WideScan`] found beyond [`MAX_LAG_SAMPLES`]: the suppressor
+    /// cannot search out there, but it does not have to. Moving the reader back by the
+    /// excess puts the same echo inside the range it does search, at no cost — the
+    /// reference being read is merely older, and it is exactly as old as the capture it
+    /// is being compared with. The caller must drop its alignment estimate, as after any
+    /// re-seat: the index space has just moved under it.
+    ///
+    /// Bounded by what the ring can still supply.
+    pub fn shift_back(&mut self, samples: u64) {
+        let room = (wide::RANGE as u64).saturating_sub(self.behind);
+        let samples = samples.min(room);
+        self.behind += samples;
+        if let Some(c) = self.cursor.as_mut() {
+            *c = c.saturating_sub(samples);
+        }
+    }
+
     /// As [`RefReader::pull`], saying *which way* alignment was lost when it was.
     ///
     /// The two are different faults with different fixes and they were indistinguishable
@@ -215,14 +303,19 @@ impl RefReader {
         // Seat the cursor on the newest reference: the sound in this capture block was
         // played BEFORE now, so its reference lies at or behind the write head and the
         // lag the suppressor searches for is non-negative by construction.
-        let seat = wpos.saturating_sub(n);
+        //
+        // `behind` is zero unless the echo was found further back than the search range
+        // (see `shift_back`); then the seat is that much older, by the same reasoning.
+        let seat = wpos.saturating_sub(n + self.behind);
         let (cursor, how) = match self.cursor {
             // Reader past the writer: the playout is not publishing as fast as the capture
             // is consuming, so there is no reference for this block yet.
             Some(c) if c + n > wpos => (seat, Pull::ReseatAhead),
             // So far behind that the true lag has left the search range — re-seat rather
             // than feed the suppressor a reference it can never line up.
-            Some(c) if wpos - (c + n) > MAX_LAG_SAMPLES as u64 => (seat, Pull::ReseatBehind),
+            Some(c) if wpos - (c + n) > MAX_LAG_SAMPLES as u64 + self.behind => {
+                (seat, Pull::ReseatBehind)
+            }
             Some(c) => (c, Pull::Aligned),
             None => (seat, Pull::ReseatBehind),
         };
@@ -239,13 +332,7 @@ mod tests {
 
     #[test]
     fn reader_reseats_when_the_streams_drift_apart() {
-        let r = Reference {
-            inner: Mutex::new(RingState {
-                buf: vec![0.0; RING],
-                wpos: 0,
-                owner: 0,
-            }),
-        };
+        let r = Reference::detached();
         let token = r.claim();
         r.publish(token, &vec![0.5; SAMPLES_PER_FRAME * 4]);
         let mut reader = RefReader::default();

@@ -46,11 +46,9 @@ struct Manifest {
     version: String,
     #[serde(default)]
     notes: Option<String>,
-    // Read only on Windows/Android (Linux applies through apt); deserialized everywhere.
-    #[cfg_attr(
-        not(any(target_os = "android", target_os = "windows")),
-        allow(dead_code)
-    )]
+    // Which platforms this release was actually published for. The entries themselves
+    // are read only on Windows/Android (Linux applies through apt); their *presence* is
+    // what decides whether a release is an update for this platform at all.
     #[serde(default)]
     platforms: std::collections::HashMap<String, PlatformEntry>,
 }
@@ -96,7 +94,6 @@ fn method() -> &'static str {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "windows"))]
 fn platform_key() -> &'static str {
     #[cfg(target_os = "android")]
     {
@@ -263,18 +260,33 @@ pub async fn update_check(
     }
     let proxy = proxy_of(&state).await;
     let m = fetch_manifest(proxy.as_deref()).await?;
-    let newer = match (parse_v(&m.version), parse_v(&current)) {
-        (Some(remote), Some(local)) => remote > local,
-        _ => false,
-    };
+    let available = offers_update(&m, &current, platform_key());
     Ok(UpdateInfo {
         configured: true,
         current,
         latest: Some(m.version),
         notes: m.notes,
-        available: newer,
+        available,
         method: method(),
     })
+}
+
+/// Is this manifest an update **for this platform**?
+///
+/// Two conditions, and the second is the one that was missing. The version must be
+/// strictly newer than what is running — equal or older is inert, which is what makes a
+/// replayed or rolled-back manifest harmless. And the release must have been published
+/// for this platform at all: a manifest is one file for every platform, so a release
+/// that shipped only some of them still raises the version for everyone. Offering that
+/// as an update is a promise nothing backs — on Linux the upgrade would run, find the
+/// apt repository still holding the old package, change nothing, and offer itself again
+/// at the next check, forever.
+fn offers_update(manifest: &Manifest, current: &str, platform: &str) -> bool {
+    let newer = match (parse_v(&manifest.version), parse_v(current)) {
+        (Some(remote), Some(local)) => remote > local,
+        _ => false,
+    };
+    newer && manifest.platforms.contains_key(platform)
 }
 
 /// Apply the update for this platform. Re-fetches and re-verifies the manifest so the
@@ -338,10 +350,17 @@ pub async fn update_install(
         // in place, auto-relaunches the new version) — NEVER the interactive installer:
         // its maintenance flow let a user reach the uninstall page, whose "remove app
         // data" option wipes the vault and forces a relink. Data must survive updates.
+        // A clean end, marked before the installer starts: in passive mode it closes a
+        // running Sona itself, and may get there before `exit` does.
+        crate::crumb!("update: handing off to the installer");
+        crate::crash::ending_cleanly();
         std::process::Command::new(&path)
             .args(["/P", "/R"])
             .spawn()
-            .map_err(|e| format!("launch installer: {e}"))?;
+            .map_err(|e| {
+                crate::crash::still_running();
+                format!("launch installer: {e}")
+            })?;
         app.exit(0);
         return Ok("installer started".into());
     }
@@ -505,6 +524,46 @@ mod tests {
         assert_eq!(parse_v("0.1.1"), parse_v(" 0.1.1 "));
         assert_eq!(parse_v("junk"), None);
         assert_eq!(parse_v("1.2"), None);
+    }
+
+    fn manifest(version: &str, platforms: &[&str]) -> super::Manifest {
+        let platforms: serde_json::Map<String, serde_json::Value> = platforms
+            .iter()
+            .map(|p| {
+                (
+                    p.to_string(),
+                    serde_json::json!({ "url": "https://example.org" }),
+                )
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({ "version": version, "platforms": platforms }))
+            .unwrap()
+    }
+
+    /// A release is an update for a platform only if it was published for that platform.
+    #[test]
+    fn a_release_is_only_an_update_where_it_was_published() {
+        use super::offers_update;
+        let full = manifest("0.1.62", &["linux-deb", "windows-x86_64", "android-arm64"]);
+        for platform in ["linux-deb", "windows-x86_64", "android-arm64"] {
+            assert!(offers_update(&full, "0.1.61", platform));
+            assert!(!offers_update(&full, "0.1.62", platform), "equal is inert");
+            assert!(!offers_update(&full, "0.1.63", platform), "older is inert");
+        }
+        // Published without the Linux package: Windows and Android are offered it, and a
+        // Linux install is not told about an upgrade its package manager cannot perform.
+        let partial = manifest("0.1.62", &["windows-x86_64", "android-arm64"]);
+        assert!(offers_update(&partial, "0.1.61", "windows-x86_64"));
+        assert!(offers_update(&partial, "0.1.61", "android-arm64"));
+        assert!(!offers_update(&partial, "0.1.61", "linux-deb"));
+        // A manifest that names no platforms at all offers nothing to anyone.
+        assert!(!offers_update(
+            &manifest("9.9.9", &[]),
+            "0.1.61",
+            "linux-deb"
+        ));
+        // …and the platform this build runs on is one the publisher knows how to name.
+        assert!(["linux-deb", "windows-x86_64", "android-arm64"].contains(&super::platform_key()));
     }
 
     #[test]

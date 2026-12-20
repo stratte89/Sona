@@ -452,3 +452,58 @@ fn sync_blobs_round_trip_and_expire() {
     assert!(db.get_sync("id1", 1000).unwrap().is_none());
     let _ = std::fs::remove_file(&path);
 }
+
+fn synchronous(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .unwrap()
+}
+const SYNC_FULL: i64 = 2;
+const SYNC_NORMAL: i64 = 1;
+
+/// By default (`QUEUE_SYNC` unset) a queue write is any other write: no PRAGMA is issued,
+/// the commit waits for the disk as through 0.1.70.
+#[test]
+fn by_default_queue_writes_wait_for_the_disk() {
+    let path = temp_path();
+    let db = Db::open(&path, &[7u8; 32]).unwrap();
+    assert_eq!(synchronous(&db.conn.lock().unwrap()), SYNC_FULL);
+    let inside = db.queue_write(|conn| Ok(synchronous(conn))).unwrap();
+    assert_eq!(inside, SYNC_FULL, "the write itself ran at FULL");
+    db.insert_message(&sample_envelope("bob", "m1"), Some(u64::MAX / 4))
+        .unwrap();
+    db.delete_message(IdentityHash::from_identifier("bob").as_str(), "m1")
+        .unwrap();
+    db.prune_expired(0).unwrap();
+    db.clamp_null_expiry(1).unwrap();
+    assert_eq!(synchronous(&db.conn.lock().unwrap()), SYNC_FULL);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `QUEUE_SYNC=normal`: queue writes commit without a sync of their own; everything else
+/// keeps waiting for one. The connection must be back on `FULL` after every queue write,
+/// whatever it did — a KT append made on a connection left at `NORMAL` could be lost to a
+/// power cut after its tree head was served.
+#[test]
+fn only_queue_writes_skip_the_sync() {
+    let path = temp_path();
+    let db = Db::open(&path, &[7u8; 32])
+        .unwrap()
+        .with_queue_sync_normal(true);
+    let sync = |db: &Db| synchronous(&db.conn.lock().unwrap());
+    assert_eq!(sync(&db), SYNC_FULL, "the connection's default");
+    let inside = db.queue_write(|conn| Ok(synchronous(conn))).unwrap();
+    assert_eq!(inside, SYNC_NORMAL, "the queue write ran at NORMAL");
+    db.insert_message(&sample_envelope("bob", "m1"), Some(u64::MAX / 4))
+        .unwrap();
+    assert_eq!(sync(&db), SYNC_FULL);
+    db.delete_message(IdentityHash::from_identifier("bob").as_str(), "m1")
+        .unwrap();
+    db.prune_expired(0).unwrap();
+    db.clamp_null_expiry(1).unwrap();
+    assert_eq!(sync(&db), SYNC_FULL);
+    // A queue write that fails still puts it back.
+    let failed = db.queue_write(|conn| conn.execute("INSERT INTO no_such_table VALUES (1)", []));
+    assert!(failed.is_err());
+    assert_eq!(sync(&db), SYNC_FULL);
+    let _ = std::fs::remove_file(&path);
+}

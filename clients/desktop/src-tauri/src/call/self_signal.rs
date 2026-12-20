@@ -19,8 +19,8 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
         call_instance_id,
         offer_id,
         reason,
+        actor_device_id,
         expires_at,
-        ..
     } = event
     else {
         return;
@@ -29,6 +29,18 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     if !s.history.is_own_device(&sender_identity_key)
         || !client_core::callstate::valid_control_expiry(expires_at, now_secs())
     {
+        return;
+    }
+    // Another of our devices is in the group call this one is in: the newer has it.
+    if crate::call::group_takeover::sibling_answered(
+        &mut s,
+        &sender_identity_key,
+        &call_instance_id,
+        &offer_id,
+        reason,
+        &actor_device_id,
+        expires_at,
+    ) {
         return;
     }
     // Through `record_call_terminal`, which reads the retention the user chose (A-9). This
@@ -58,6 +70,8 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     {
         if let Some(offer) = s.group_incoming.take() {
             eng().cancel_ring(&offer.ring_handle, "");
+            // Handled on a sibling, the call goes on: joinable from here (`group_seen`).
+            crate::call::group_seen::ring_over(&mut s, &offer, answered_elsewhere(reason));
         }
         eng().emit("group_call", handled_event(reason));
     } else if let Some(pending) = s
@@ -67,6 +81,7 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
         // Answered on a sibling while this device was waiting on the coordinator: its
         // system call has to come down with the claim.
         eng().end_system_call(&pending.offer.ring_handle, disconnect_cause(reason));
+        crate::call::group_seen::ring_over(&mut s, &pending.offer, answered_elsewhere(reason));
         eng().emit("group_call", handled_event(reason));
     } else if let Some(pending) = s
         .claiming
@@ -77,24 +92,31 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     }
 }
 
-/// Tell our own siblings an explicit final outcome.
+fn answered_elsewhere(reason: client_core::callstate::CallTerminalReason) -> bool {
+    reason == client_core::callstate::CallTerminalReason::AnsweredElsewhere
+}
+
+/// Tell our own siblings an explicit final outcome. Returns when it was said (the stamp the
+/// message carries), or 0 when there was no other device of ours to say it to.
 pub(crate) fn ring_terminal_selfsync(
     client: &Arc<Client>,
     s: &mut Session,
     call_instance_id: &str,
     offer_id: &str,
     reason: client_core::callstate::CallTerminalReason,
-) {
+) -> u64 {
     if !s.multi_device {
-        return;
+        return 0;
     }
     let actor_device_id = s.history.self_device_id();
-    let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
+    let said_at = now_secs();
+    let expires_at = said_at.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
     let sess = &mut *s;
     let Some(account) = sess.account.as_mut() else {
-        return;
+        return 0;
     };
     let me = account.account_id().to_string();
+    let mut told = 0;
     if let Ok(envelopes) = client.call_terminal_selfsync_v2(
         account,
         &sess.history,
@@ -104,6 +126,9 @@ pub(crate) fn ring_terminal_selfsync(
         &actor_device_id,
         expires_at,
     ) {
+        if !envelopes.is_empty() {
+            told = said_at;
+        }
         let _ = post_call_controls(client, s, &envelopes);
     }
     // Our own siblings ring too, and one of them may be a locked phone: send them the
@@ -117,6 +142,7 @@ pub(crate) fn ring_terminal_selfsync(
         reason,
         expires_at,
     );
+    told
 }
 
 #[cfg(test)]

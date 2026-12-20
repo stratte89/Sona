@@ -69,6 +69,8 @@ impl Client {
             .json(roster)
             .send()
             .await?;
+        // A new roster epoch for our account: nothing resolved before stands in for it.
+        self.forget_reused_routes();
         ensure_ok(resp).await
     }
     /// Fetch and fully verify a contact's device roster: pinned tree head, Merkle
@@ -120,7 +122,7 @@ impl Client {
     /// hand to the new device over the linking channel.
     pub async fn upload_sync_blob(&self, blob: Vec<u8>) -> Result<String> {
         let resp = self
-            .http
+            .bulk
             .post(format!("{}/v1/sync", self.base_url))
             .body(blob)
             .send()

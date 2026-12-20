@@ -176,10 +176,13 @@ fn random_hex_id() -> String {
     rand::rngs::OsRng.fill_bytes(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+mod fanroutes;
 mod link;
 mod revoke;
 mod roster;
 mod routes;
 mod selfsync;
 
+use fanroutes::routed;
+pub use fanroutes::FanRoutes;
 pub use routes::{DeviceRoute, RosterUpdate};

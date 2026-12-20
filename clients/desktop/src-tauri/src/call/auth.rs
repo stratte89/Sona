@@ -99,3 +99,27 @@ pub(super) fn local_group_coordinator(session: &Session, coordinator: &GroupCoor
             && coordinator.device_id == session.history.self_device_id()
     })
 }
+
+/// The username of the account a device key belongs to: a contact's own (primary) key, or
+/// one of the devices of their verified roster. A group call knows each member by the key
+/// of the device on their leg — the one that won their account's answer — and a member who
+/// answered on a linked device is a key no contact is pinned under; looked up as a contact
+/// key alone, they were nameless: their leave and their end of a call they rang were
+/// ignored, and the page and the leg's re-offer named them by a key prefix.
+///
+/// Else the name a group we are in lists the key (or its account) under: a member who is
+/// nobody's contact here is known by the group alone — by contacts alone they were
+/// nameless just the same (their leave ignored, and no room could be sealed for them, so
+/// their pair never came back after a drop). Naming only: what a member may do is checked
+/// against the group's members (`verified_group_member`).
+pub(crate) fn member_username(history: &History, key: &str) -> Option<String> {
+    history
+        .username_for_peer(key)
+        .or_else(|| {
+            let account = history.attribute_device(key);
+            (account != key)
+                .then(|| history.username_for_peer(&account))
+                .flatten()
+        })
+        .or_else(|| history.group_member_username(key))
+}

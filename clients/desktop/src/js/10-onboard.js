@@ -94,6 +94,7 @@ function applyInvite(inv) {
   $('#cx-token').value = inv.token || '';
   // Show the user what the invite filled in (token + pinned key live under Advanced).
   $('#cx-adv').open = true;
+  syncOnionUi();
   toast('Invite applied — review and continue', 'ok');
 }
 $('#cx-scan').onclick = async () => {
@@ -113,6 +114,34 @@ $('#cx-server').addEventListener('input', () => {
     el.value = el.value.slice(m[1].length);
   }
 });
+// ── Onion relays ────────────────────────────────────────────────────────────────
+// An onion service is its own encrypted, authenticated channel, so its address is
+// http:// — there is no certificate authority for .onion and nothing for TLS to add.
+// Typing one selects that scheme and says what it needs (Tor running); the backend
+// routes it through Tor regardless of what is chosen here.
+const isOnionHost = (host) => /^[^/]*\.onion(:\d+)?(\/|$)/i.test(String(host).trim());
+function syncOnionUi() {
+  const onion = isOnionHost($('#cx-server').value);
+  $('#cx-onion-hint').hidden = !onion;
+  if (onion) $('#cx-scheme').value = 'http://';
+}
+$('#cx-server').addEventListener('input', syncOnionUi);
+$('#cx-server').addEventListener('change', syncOnionUi);
+// A proxy typed on the connect screen has to be in force BEFORE the first request —
+// that request is what would otherwise reveal this device's address to the relay.
+// Left empty, whatever is already set (or the onion default) stands.
+async function applyConnectProxy() {
+  const proxy = $('#cx-proxy').value.trim();
+  if (proxy) await invoke('set_socks_proxy', { proxy });
+}
+// Turn "connection refused on a loopback port" into the thing the user can act on.
+function relayErr(e) {
+  const msg = say(e);
+  return isOnionHost($('#cx-server').value)
+    ? `${msg} — is Tor (or Orbot) running? Sona expects it on ${$('#cx-proxy').value.trim() || '127.0.0.1:9050'}.`
+    : msg;
+}
+
 // Dev default 127.0.0.1:5002 wants http:// (matches the old baked-in default).
 (() => {
   const host = $('#cx-server').value.trim();
@@ -122,9 +151,10 @@ $('#cx-fetch').onclick = async () => {
   const url = relayUrl();
   if (!$('#cx-server').value.trim()) return toast('Enter a relay address first', 'err');
   try {
+    await applyConnectProxy();
     $('#cx-pin').value = await invoke('fetch_kt_pubkey', { baseUrl: url, accessToken: relayToken() });
     $('#cx-fetch-hint').hidden = false;
-  } catch (e) { toast('Fetch failed: ' + say(e), 'err'); }
+  } catch (e) { toast('Fetch failed: ' + relayErr(e), 'err'); }
 };
 async function finishConfigure(url, pin) {
   await invoke('configure', { baseUrl: url, pinnedKtKey: pin, accessToken: relayToken() });
@@ -135,6 +165,7 @@ $('#cx-continue').onclick = async () => {
   const url = relayUrl();
   if (!$('#cx-server').value.trim()) return toast('Enter a relay address', 'err');
   const pastedPin = $('#cx-pin').value.trim();
+  try { await applyConnectProxy(); } catch (e) { return toast(say(e), 'err'); }
   // Power path: a pin was pasted under Advanced — trust the user's out-of-band value.
   if (pastedPin) return finishConfigure(url, pastedPin).catch((e) => toast(say(e), 'err'));
   // Default path: fetch the KT key and show a fingerprint confirm step first.
@@ -142,7 +173,7 @@ $('#cx-continue').onclick = async () => {
   busy(btn, true, 'Fetching key…');
   let key;
   try { key = await invoke('fetch_kt_pubkey', { baseUrl: url, accessToken: relayToken() }); }
-  catch (e) { busy(btn, false); return toast('Could not reach relay: ' + say(e), 'err'); }
+  catch (e) { busy(btn, false); return toast('Could not reach relay: ' + relayErr(e), 'err'); }
   busy(btn, false);
   const fpr = await keyFingerprint(key).catch(() => key);
   const card = openModal(
@@ -192,12 +223,14 @@ $('#cr-create').onclick = async () => {
       password: crPass.value,
       inviteCode: $('#cr-invite').value.trim() || null,
     });
+    const password = crPass.value;
     crPass.value = '';
     crPass2.value = '';
     $('#cr-invite').value = '';
     busy(btn, false);
     toast('Identity created', 'ok');
-    openChats();
+    await openChats();
+    suggestQuickUnlock(password); // PIN, and auto-unlock on a computer — see 70-applock.js
   } catch (e) { toast(say(e), 'err'); busy(btn, false); }
 };
 
@@ -402,6 +435,7 @@ $('#lk-finish').onclick = async () => {
       toast('Linked — history transfer expired, re-sync from Settings', '');
     }
     await afterUnlock();
+    suggestQuickUnlock(password); // a freshly linked device has no quick unlock either
   } catch (e) {
     // Most common: primary hasn't approved yet, or a mistyped password. Keep the code.
     toast(say(e), 'err');
@@ -415,19 +449,90 @@ let lastActivity = Date.now();
 setInterval(async () => {
   if (!sec || !sec.lock_after_secs) return;
   if (['loading', 'connect', 'create', 'unlock'].includes(current)) return;
-  if (Date.now() - lastActivity >= sec.lock_after_secs * 1000) await doLock(true);
+  // A call in progress is not an idle app — the shell's own auto-lock waits calls out for
+  // the same reason. Somebody watching a share, or a call running in its own window while
+  // this one sits untouched, must not be hung up by the lock; the delay counts from the
+  // call's end.
+  // But a call the page only believes in (an end it missed) must not keep the lock off for
+  // ever: once the delay has run out, the shell says whether there is a call; with none,
+  // the stale call screen goes and the app locks as usual.
+  const inCall = typeof callUi !== 'undefined' && !!callUi.mode;
+  if (!inCall && idleWasCall) { idleWasCall = false; lastActivity = Date.now(); }
+  if (inCall) idleWasCall = true; // the delay counts from the call's end, however short
+  if (Date.now() - lastActivity < sec.lock_after_secs * 1000) return;
+  if (inCall) {
+    if (await shellHasCall()) { lastActivity = Date.now(); return; }
+    if (callUi.mode) hideCall();
+  }
+  await doLock(true);
 }, 5000);
+let idleWasCall = false;
+// Any call the shell holds — ringing, joining, running or reconnecting, 1:1 or group.
+// Unknown (the command failed): treated as a call, the safe side for a call in progress.
+async function shellHasCall() {
+  try {
+    const st = await invoke('call_status');
+    return !!st && ['active', 'incoming', 'claiming', 'reconnecting', 'group_active', 'group_incoming', 'group_claiming'].some((k) => st[k]);
+  } catch (_) { return true; }
+}
 
 async function doLock(auto) {
   try { await invoke('lock'); } catch (e) { return toast(say(e), 'err'); }
+  // Locking ends any call (the shell hangs it up before the keys go): its overlay goes
+  // too, or the unlock finds a "connected" call with nobody in it.
+  if (callUi.mode) hideCall();
   closeModal(); hideCtx(); closeLightbox();
   // Locking drops the keys — drop the decrypted media this session cached too
   // (clear() runs each cache's onEvict: blob URLs revoked, audio released).
   clearMediaCaches();
+  scrubDecryptedUi();
   await refreshSec();
   renderUnlock();
   show('unlock');
   if (auto) toast('Locked after inactivity');
+}
+
+// Locking drops the keys in the backend; this drops what they decrypted from the page.
+//
+// The screens are not destroyed when another one is shown — they are faded out and
+// left in place. So behind the lock screen the open conversation, every chat-list
+// preview, the pinned-message bar, the request list and the search box were all still
+// in the document as plain text: there for anything that reads a window's contents
+// rather than its pixels (the accessibility tree, a screen reader, a page inspector),
+// and for as long as the app stayed locked. Everything removed here is rebuilt from
+// the vault by the ordinary render path after the next unlock.
+//
+// Unsent text is the user's own and is kept: the composer is stashed as a draft (in
+// memory, never on disk) and comes back when the conversation is reopened.
+function scrubDecryptedUi() {
+  try { stopTyping(); } catch (_) {}
+  try { saveDraft(); } catch (_) {}
+  try { clearReply(); } catch (_) {}
+  // Lists and pictures: emptied. Each is filled again when its screen is next opened.
+  for (const id of ['#th-thread', '#ch-list', '#rq-list', '#gs-members', '#ng-members',
+    '#cs-qr', '#th-avatar', '#cs-avatar', '#gs-avatar']) {
+    const box = $(id);
+    if (box) box.replaceChildren();
+  }
+  // Names, safety numbers and the like: blanked (leaf text nodes only — never an
+  // element that owns other elements).
+  for (const id of ['#th-pintext', '#th-replytext', '#th-name', '#th-sub', '#th-kc-num',
+    '#th-safetynum', '#cs-name', '#cs-username', '#cs-nick-state', '#gs-name', '#gs-count']) {
+    const el = $(id);
+    if (el && !el.firstElementChild) el.textContent = '';
+  }
+  for (const id of ['#nc-user', '#ng-name', '#ch-search']) {
+    const el = $(id);
+    if (el) el.value = '';
+  }
+  const pinbar = $('#th-pinbar');
+  if (pinbar) pinbar.hidden = true;
+  lastConvs = [];
+  curPins = [];
+  typingState.clear();
+  // No conversation is open any more; a sync that lands while locked has nothing to
+  // repaint into.
+  cur = { kind: 'chat', peer: null, username: null, verified: false, safety: '', keyChanged: false, timer: null, blocked: false };
 }
 
 // ── PIN reminder (every Nth open, so the PIN isn't forgotten) ─────────────────────

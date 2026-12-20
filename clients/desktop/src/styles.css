@@ -157,6 +157,13 @@ textarea { line-height: 1.4; }
 }
 .icon-btn:hover { background: var(--panel-2); color: var(--text); }
 .icon-btn svg { width: 21px; height: 21px; }
+/* The group's call button while a call of the group runs without us: "Join call". */
+.icon-btn.join {
+  width: auto; padding: 0 12px 0 10px; display: inline-flex; align-items: center; gap: 6px;
+  border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap;
+  background: rgba(16,185,129,.12); color: var(--brand-2);
+}
+.icon-btn.join svg { width: 18px; height: 18px; }
 
 .bar-peer { flex: 1; display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: none; cursor: pointer; color: inherit; padding: 4px 6px; border-radius: 8px; }
 .bar-peer:hover { background: var(--panel-2); }
@@ -731,6 +738,11 @@ textarea { line-height: 1.4; }
 .toast.show { transform: translate(-50%, 0); opacity: 1; }
 .toast.err { border-color: var(--danger-dim); }
 .toast.ok  { border-color: var(--brand-dim); }
+/* A toast with a button in it (the crash notice): clickable, the button beside the text. */
+.toast.act { pointer-events: auto; display: flex; align-items: center; gap: 12px; }
+.toast.act .btn { width: auto; margin: 0; white-space: nowrap; }
+/* Crash records keep their lines (a stack is a column of module+offset): scroll, don't break. */
+.linkcode.crashtext { white-space: pre; word-break: normal; overflow-x: auto; }
 
 /* ── Voice messages ─────────────────────────────────────────────── */
 .mic-btn { color: var(--muted); }
@@ -785,7 +797,8 @@ textarea { line-height: 1.4; }
 }
 .call-top {
   display: flex; align-items: center; gap: 12px; flex: none;
-  padding: calc(env(safe-area-inset-top, 0px) + 14px) 16px 4px;
+  padding: calc(env(safe-area-inset-top, 0px) + 14px) calc(16px + env(safe-area-inset-right, 0px))
+    4px calc(16px + env(safe-area-inset-left, 0px));
 }
 .call-icon {
   flex: none; width: 42px; height: 42px; border: none; border-radius: 50%;
@@ -802,9 +815,12 @@ textarea { line-height: 1.4; }
   font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums;
   display: flex; align-items: center; gap: 6px; min-height: 18px;
 }
+/* Side insets for a phone held sideways (its notch / nav bar); the stage layer inherits
+   this padding, so the tiles keep clear of them too. */
 .call-stage {
   position: relative; flex: 1; min-height: 0;
-  display: flex; align-items: center; justify-content: center; padding: 10px 16px;
+  display: flex; align-items: center; justify-content: center;
+  padding: 10px calc(16px + env(safe-area-inset-right, 0px)) 10px calc(16px + env(safe-area-inset-left, 0px));
 }
 .call-idle { display: flex; flex-direction: column; align-items: center; gap: 16px; }
 .call-avatar { width: 108px; height: 108px; font-size: 42px; }
@@ -814,7 +830,9 @@ textarea { line-height: 1.4; }
   50% { box-shadow: 0 0 0 18px rgba(16, 185, 129, 0); }
 }
 .call-hint { color: var(--faint); font-size: 12px; margin: 0; text-align: center; }
-.call-bar { flex: none; display: flex; align-items: center; }
+/* Above the stage's tile layer (z-index 1), so a thumbnail can never take a tap meant for
+   mute, share or hang-up. */
+.call-bar { flex: none; display: flex; align-items: center; position: relative; z-index: 2; }
 .call-barid { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .call-barname {
   font-size: 15px; font-weight: 700;
@@ -835,9 +853,6 @@ textarea { line-height: 1.4; }
 .call-btn.ok { background: var(--brand); color: #06281c; }
 .call-btn.danger { background: var(--danger); color: #2b0707; }
 .call-btn.on { background: var(--brand-dim); }
-/* Share, while the other person is sharing: one screen at a time (the button keeps its
-   place and its tooltip says why — see setCallButtons). */
-.call-btn:disabled { opacity: .4; cursor: not-allowed; }
 
 /* Phone: identity in the top bar, controls as one centred row of circles. */
 @media (max-width: 700px) {
@@ -858,7 +873,8 @@ textarea { line-height: 1.4; }
   .call-top { justify-content: flex-end; }
   .call-top .call-topid { display: none; }
   #call-collapse { order: 2; }
-  .call-stage { padding-bottom: 118px; }
+  /* Clear of the floating bar, which itself sits above the bottom inset. */
+  .call-stage { padding-bottom: calc(118px + env(safe-area-inset-bottom, 0px)); }
   .call-bar {
     position: absolute; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom, 0px));
     transform: translateX(-50%);
@@ -884,6 +900,10 @@ textarea { line-height: 1.4; }
   top: calc(env(safe-area-inset-top, 0px) + 62px);
   right: calc(env(safe-area-inset-right, 0px) + 14px);
   width: min(320px, calc(100vw - 28px));
+  /* Taller than a small window now that it lists apps: scroll inside the card rather
+     than run off the bottom of the call, where the last rows could not be reached. */
+  max-height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 76px);
+  overflow-y: auto; overscroll-behavior: contain;
   padding: 14px 16px;
   background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--r);
   box-shadow: var(--shadow);
@@ -906,6 +926,33 @@ textarea { line-height: 1.4; }
 .cset-row.on .cset-switch { background: var(--brand-dim); }
 .cset-row.on .cset-switch::after { transform: translateX(18px); background: var(--brand-2); }
 .cset-hint { color: var(--faint); font-size: 12px; margin: 4px 0 0; }
+/* Apps whose sound a share carries ("sa-": painted into both the call settings and the
+   share picker by 87-shareapps.js). A checklist, not switches: several can be on. */
+.cset-apps { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.sa-head { margin: 0 0 4px; font-size: 12.5px; color: var(--muted); }
+.sa-list { display: flex; flex-direction: column; max-height: 168px; overflow-y: auto; }
+.sa-app {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 2px;
+  border: none; background: none; cursor: pointer; text-align: left;
+  color: var(--text); font-family: inherit; font-size: 13.5px;
+}
+.sa-app .sp-box { margin-top: 1px; }
+.sa-app.on .sp-box { background: var(--brand-2); border-color: var(--brand-2); }
+.sa-app.on .sp-box::after { transform: rotate(45deg) scale(1); }
+.sa-text { min-width: 0; display: flex; flex-direction: column; }
+.sa-name, .sa-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sa-detail { font-size: 11.5px; color: var(--faint); }
+/* Listed but not shareable: shown with the reason rather than left out, so an app that
+   is missing from the list never has to be explained. */
+.sa-app:disabled { cursor: not-allowed; }
+.sa-app:disabled .sa-name, .sa-app:disabled .sp-box { opacity: .45; }
+.sa-note { margin: 4px 0 0; font-size: 12px; color: var(--faint); }
+.sa-note:empty { display: none; }
+.sp-apps { padding: 10px 18px 4px; border-top: 1px solid var(--line); }
+.sp-apps .sa-list { max-height: 112px; }
+/* A lone dropdown among the switches: the same field the device pickers use, with the
+   room a row has above it. */
+.cset-sharebuf { margin: 10px 0 0; }
 /* Device dropdowns — the same pair appears in Settings as .devfield. */
 .cset-devices { padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .cset-field { display: block; margin-bottom: 8px; }
@@ -1008,33 +1055,166 @@ textarea { line-height: 1.4; }
 @media (max-width: 640px) {
   .sp-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
   .sp-body { padding: 12px 14px; }
-  .sp-head, .sp-tabs, .sp-foot { padding-left: 14px; padding-right: 14px; }
+  .sp-head, .sp-tabs, .sp-foot, .sp-apps { padding-left: 14px; padding-right: 14px; }
 }
 
-/* ── Video calls / screen share ─────────────────────────────────── */
-/* With live video the tiles take the whole stage and the avatar steps aside. */
+/* ── Video calls: the stage of stream tiles ───────────────────────────────────────
+   Every live stream is a tile (86-callstage.js builds and places them): the one with the
+   stage, and the others as thumbnails — in a strip below it on a desktop window, small
+   over its bottom-right edge on a phone and in fullscreen. Tiles are positioned from JS
+   (their boxes follow the room and each picture's aspect, never its resolution) and swap
+   places by a transform, so nothing reflows while they move. */
+/* A stream on the stage covers the avatar card. With only our own video up the card
+   stays, centred in what the strip leaves of the stage. */
 .callui.has-video .call-idle { display: none; }
+.callui.has-tiles .call-idle {
+  transform: translateY(calc(var(--strip-room, 0px) / -2));
+  transition: transform .19s cubic-bezier(.2, .8, .25, 1);
+}
+/* A layer over the whole stage. `padding: inherit` makes its content box the stage's;
+   clicks go through it to the avatar card except where a tile is. */
 .call-video {
-  display: flex; gap: 10px; align-items: center; justify-content: center;
-  width: 100%; height: 100%; min-height: 0;
+  position: absolute; inset: 0; z-index: 1; padding: inherit;
+  pointer-events: none;
 }
-.cv-tile {
-  max-width: 100%; max-height: 100%;
-  border-radius: 12px; background: #000;
+.vt {
+  position: absolute; left: 0; top: 0; z-index: 1;
+  transform-origin: 0 0; pointer-events: auto;
+  overflow: hidden; border-radius: 12px; background: #000;
   box-shadow: 0 6px 30px rgba(0, 0, 0, .5);
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+  transition: box-shadow .16s ease;
 }
-/* Screen share dominates; the camera becomes a side thumbnail when both run. */
-.call-video.both .cv-screen { flex: 1 1 auto; min-width: 0; }
-.call-video.both .cv-camera { width: 22%; max-width: 260px; align-self: flex-end; }
-@media (max-width: 700px) {
-  .call-video.both { flex-direction: column; }
-  .call-video.both .cv-camera { width: 40%; align-self: flex-end; }
+.vt-main { cursor: default; }
+/* object-fit only absorbs the rounding of the box to whole pixels — and in fullscreen,
+   where the tile is the screen, letterboxes the picture inside it. */
+.vt-pic { display: block; width: 100%; height: 100%; object-fit: contain; }
+/* Thumbnails: above the stage's tile (they lie over it on a phone), a hairline frame,
+   and a brand ring under the pointer — they are buttons. */
+.vt-thumb {
+  z-index: 2; border-radius: 10px;
+  box-shadow: 0 0 0 1px var(--line-2), 0 4px 18px rgba(0, 0, 0, .45);
+}
+.vt-thumb:hover { box-shadow: 0 0 0 2px var(--brand), 0 4px 18px rgba(0, 0, 0, .45); }
+.vt:focus-visible {
+  outline: none; border-radius: 12px;
+  box-shadow: 0 0 0 2px var(--brand-2), 0 4px 18px rgba(0, 0, 0, .45);
+}
+.vt-thumb:focus-visible { border-radius: 10px; }
+/* The other person as a thumbnail, while a stream of ours has the stage. */
+.vt-avatar { display: grid; place-items: center; background: var(--panel-2); }
+.vt-avatar .avatar { width: 44px; height: 44px; font-size: 18px; }
+/* Whose it is, and "Live" on a screen: bottom-left, on the same glass as the buttons. */
+.vt-tag {
+  position: absolute; left: 10px; bottom: 10px; max-width: calc(100% - 20px);
+  display: flex; align-items: center; gap: 6px;
+  padding: 3px 8px; border-radius: 8px;
+  font-size: 12.5px; font-weight: 600; line-height: 16px; color: #fff;
+  background: rgba(12, 16, 20, .62);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+.vt-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vt-live {
+  flex: none; padding: 0 5px; border-radius: 4px;
+  font-size: 9.5px; font-weight: 800; letter-spacing: .07em; line-height: 15px;
+  text-transform: uppercase; background: var(--danger); color: #2b0707;
+}
+.vt-thumb .vt-tag {
+  left: 6px; bottom: 6px; max-width: calc(100% - 12px);
+  gap: 5px; padding: 2px 6px; border-radius: 7px; font-size: 11px;
+}
+.vt-thumb .vt-live { padding: 0 4px; font-size: 8.5px; line-height: 13px; }
+.vt-tiny .vt-live { display: none; }
+/* Ours, until capture has produced its first frame. */
+.vt-note {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 6px;
+  font-size: 11px; color: var(--muted); background: rgba(10, 14, 17, .65);
+  text-align: center; pointer-events: none;
+}
+/* In the corner bubble a tile is just the picture. */
+.vt-bubble { border-radius: 0; box-shadow: none; cursor: inherit; }
+.vt-bubble .vt-tag, .vt-bubble .vt-ctls, .vt-bubble .vt-note { display: none; }
+/* Group calls (89-groupstage.js). "Preview" in the stage's tag while the sharer still sends
+   the thumbnail layer (the full stream follows a pick within a second or two). */
+.vt-q { flex: none; font-weight: 500; color: rgba(255, 255, 255, .72); }
+.vt-q::before { content: "· "; }
+/* Top-left notices, on the same glass as the tag, clear of the buttons top-right: our own
+   share's reach, and a member's share that this end's connection holds to a preview. */
+.vt-reach, .vt-flag {
+  position: absolute; left: 10px; top: 10px; max-width: calc(100% - 104px);
+  display: flex; flex-direction: column;
+  padding: 3px 8px; border-radius: 8px;
+  font-size: 12px; font-weight: 600; line-height: 16px; color: #fff;
+  background: rgba(12, 16, 20, .62);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+.vt-reach > span, .vt-flag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vt-flag { display: block; color: #fcd34d; }
+.vt-reach-lim { color: #fca5a5; }
+.vt-reach-short { display: none; }
+.vt-thumb .vt-reach {
+  left: 6px; top: 6px; max-width: calc(100% - 12px);
+  padding: 2px 6px; border-radius: 7px; font-size: 11px; line-height: 14px;
+}
+.vt-thumb .vt-reach-long { display: none; }
+.vt-thumb .vt-reach-short { display: inline; }
+.vt-tiny .vt-reach, .vt-bubble .vt-reach, .vt-thumb .vt-reach-why,
+.vt-thumb .vt-flag, .vt-bubble .vt-flag { display: none; }
+/* A member's leg dropped and is being brought back: their last picture, dimmed, under
+   "reconnecting…" — in the corner bubble too, where nothing else is said. */
+.vt-away .vt-pic { opacity: .4; }
+.vt-away .vt-live { display: none; }
+.vt-awaynote {
+  inset: auto; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  flex-direction: row; gap: 8px; padding: 6px 12px; border-radius: 10px; white-space: nowrap;
+  background: rgba(12, 16, 20, .8); color: #fff; font-size: 12.5px; font-weight: 600;
+}
+.vt-bubble .vt-awaynote { display: flex; }
+/* A group call's members, on the group's card (90-groupcall.js): a wrapping row of name
+   chips under the avatar, each with what is worth knowing about them. */
+.call-members {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
+  max-width: min(640px, 100%); margin: 0; padding: 0; list-style: none;
+}
+.cmem {
+  display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%;
+  padding: 4px 11px 4px 4px; border-radius: 999px;
+  background: var(--panel-2); box-shadow: 0 0 0 1px var(--line-2);
+  font-size: 13px; line-height: 18px;
+}
+.cmem-av { width: 24px; height: 24px; font-size: 11px; }
+.cmem-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.cmem-mark { display: flex; align-items: center; gap: 5px; flex: none; font-size: 12px; color: var(--muted); }
+.cmem.live .cmem-mark { color: var(--brand-2); }
+.cmem.old .cmem-mark { color: #fcd34d; }
+.cmem.away .cmem-av { opacity: .5; }
+.cmem .spinner-sm { width: 10px; height: 10px; }
+/* The "+N" chip: the streams the strip has no room for. Framed like a thumbnail, and a
+   button like one. */
+.vt-more {
+  position: absolute; left: 0; top: 0; z-index: 2; pointer-events: auto;
+  display: grid; place-items: center; padding: 0;
+  border: none; border-radius: 10px; cursor: pointer;
+  background: var(--panel-2); color: var(--text);
+  font-family: inherit; font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1px var(--line-2), 0 4px 18px rgba(0, 0, 0, .45);
+  transition: box-shadow .16s ease; -webkit-tap-highlight-color: transparent;
+}
+.vt-more:hover, .vt-more[aria-expanded="true"] {
+  box-shadow: 0 0 0 2px var(--brand), 0 4px 18px rgba(0, 0, 0, .45);
+}
+.vt-more:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--brand-2), 0 4px 18px rgba(0, 0, 0, .45); }
+@media (prefers-reduced-motion: reduce) {
+  .callui.has-tiles .call-idle { transition: none; }
+  .vt { transition: none; }
 }
 
 /* ── Minimised call bubble ───────────────────────────────────────────────────────
    Parked over the app while a call runs collapsed. Positioned purely by transform
-   from the top-left (same mechanism as the self-view PiP) so drag and corner-snap
-   are one thing. Sits above the app chrome but below the lightbox/toasts. */
+   from the top-left so drag and corner-snap are one thing. Sits above the app chrome but below the lightbox/toasts. */
 .callmini {
   /* Read by placeMini (JS) — see there for why the insets travel as properties. */
   --cm-sat: env(safe-area-inset-top, 0px); --cm-sab: env(safe-area-inset-bottom, 0px);
@@ -1051,13 +1231,9 @@ textarea { line-height: 1.4; }
   position: relative; height: 100px; background: #000;
   display: flex; align-items: center; justify-content: center; overflow: hidden;
 }
-.cm-stage .call-video { gap: 0; }
-.cm-stage .cv-tile { border-radius: 0; box-shadow: none; }
-/* A screen share plus a camera will not fit a 136 px bubble: the share wins. */
-.cm-stage .call-video.both .cv-camera { display: none; }
 .cm-avatar { width: 54px; height: 54px; font-size: 22px; }
 .cm-expand {
-  position: absolute; top: 6px; right: 6px;
+  position: absolute; top: 6px; right: 6px; z-index: 2; /* over the stage layer */
   width: 28px; height: 28px; border: none; border-radius: 50%; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
   background: rgba(10, 14, 17, .72); color: var(--text);
@@ -1076,37 +1252,22 @@ textarea { line-height: 1.4; }
 .cm-btn svg { width: 15px; height: 15px; }
 .cm-btn.on { background: var(--brand-dim); }
 .cm-btn.danger { background: var(--danger); color: #2b0707; }
-
-/* ── Self-view PiP (your outgoing camera / screen) ────────────────
-   Positioned purely via transform from the top-left (JS: placePip) so dragging and
-   the snap-to-corner animation are one mechanism; touch-action none keeps a drag
-   from scrolling the call screen underneath. */
-.call-self {
-  position: absolute; left: 0; top: 0; z-index: 2;
-  display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
-  touch-action: none; will-change: transform; cursor: grab;
+/* The call's leg is being resumed: said over the picture, and the time (which stands still
+   meanwhile) dimmed. */
+.cm-reconn { display: none; }
+.callmini.reconnecting .cm-reconn {
+  position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 2;
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 3px 6px; border-radius: 8px; background: rgba(10, 14, 17, .78);
+  font-size: 10.5px; line-height: 14px; color: #fbbf24; white-space: nowrap;
 }
-.call-self.snap { transition: transform .22s cubic-bezier(.2, .8, .25, 1); }
-.call-self.side-l { align-items: flex-start; }
-.self-tile {
-  position: relative; width: 128px; min-height: 72px;
-  border-radius: 12px; overflow: hidden; background: #000;
-  border: 1px solid var(--line-2); box-shadow: 0 4px 18px rgba(0, 0, 0, .45);
-}
-.self-tile canvas { display: block; width: 100%; height: auto; }
-.self-tile .self-note {
-  position: absolute; inset: 0; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 6px;
-  font-size: 10.5px; color: var(--muted); background: rgba(10, 14, 17, .65);
-  text-align: center;
-}
-.self-tag {
-  font-size: 10px; font-weight: 600; letter-spacing: .04em; color: var(--faint);
-  background: rgba(10, 14, 17, .7); padding: 2px 9px; border-radius: 999px;
-}
-@media (min-width: 900px) {
-  .self-tile { width: 200px; min-height: 112px; }
-}
+.cm-reconn .spinner-sm { width: 9px; height: 9px; border-width: 1.6px; border-top-color: #fbbf24; }
+.callmini.reconnecting .cm-time { opacity: .45; }
+/* Room the open chat's thread keeps at one end for the bubble lying over it (81-callmini.js),
+   so its newest message scrolls clear of the bubble; the jump-to-latest button stays above. */
+.thread.cm-room-b::after { content: ""; flex: none; height: var(--cm-room-b, 0px); }
+.thread.cm-room-t::before { content: ""; flex: none; height: var(--cm-room-t, 0px); }
+.jump-fab { margin-bottom: var(--cm-fab-lift, 0px); }
 
 /* ── Desktop two-pane layout (≥900px): chats sidebar + main area ─── */
 .main-empty { display: none; }
@@ -1263,6 +1424,11 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   padding: 3px 4px; border-radius: 8px;
 }
 .react-picker button:hover { background: var(--panel); transform: scale(1.15); }
+/* The desktop quick-react bar borrows the #ctxmenu node and swaps its class for
+   .react-picker — which drops everything .ctxmenu gave it, `position: fixed` included.
+   Without this the bar was an ordinary in-flow element: the left/top the script computes
+   did nothing and it landed wherever the document put it, usually the top of the window. */
+#ctxmenu.react-picker { position: fixed; z-index: 45; animation: pop .12s ease; }
 
 /* ── Long-press message sheet (touch): dim + blur everything, keep the pressed
       bubble in focus, emoji row above it, actions below (positioned from JS). ── */
@@ -1304,6 +1470,10 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .aq-chip .aq-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .aq-chip .aq-rm { border: none; background: none; color: var(--faint); cursor: pointer; display: inline-flex; padding: 2px; border-radius: 6px; flex: none; }
 .aq-chip .aq-rm:hover { color: var(--danger); background: var(--panel); }
+/* Every icon holder sizes its own <svg>; without these the file glyph and the remove
+   button collapse to nothing in WebKitGTK and a queued file cannot be taken back out. */
+.aq-chip .aq-ico svg { width: 18px; height: 18px; }
+.aq-chip .aq-rm svg { width: 14px; height: 14px; }
 .drop-overlay {
   position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
   background: color-mix(in srgb, var(--brand) 14%, rgba(0,0,0,.55)); backdrop-filter: blur(2px);
@@ -1825,20 +1995,20 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .ep-cell:hover { background: var(--panel-2); transform: scale(1.12); }
 .ep-empty { grid-column: 1 / -1; text-align: center; color: var(--muted); font-size: 13px; }
 
-/* ── Call stream controls: overlay buttons + the volume popover ──────
-   The three dots and the fullscreen toggle ride on top of the picture, Discord-style:
-   invisible until the pointer is over the stage, always visible on touch (there is no
-   hover to reveal them with). The same menu opens on right-click anywhere on the
-   stream, which is where most people reach for it first. */
-.call-video { position: relative; }
-.cv-ctls {
+/* ── Call stream controls: each tile's buttons + the volume popover ──────
+   The three dots and the fullscreen toggle ride on top of every tile's picture,
+   Discord-style: invisible until the pointer is over the tile. Touch has no hover to
+   reveal them with, so there the stage's tile shows them all the time, and a thumbnail is
+   tapped onto the stage (or long-pressed for its menu). The same menu opens on
+   right-click anywhere on a tile, which is where most people reach for it first. */
+.vt-ctls {
   position: absolute; top: 10px; right: 10px; z-index: 3;
   display: flex; gap: 6px;
   opacity: 0; transition: opacity .16s ease;
 }
-.call-video:hover .cv-ctls,
-.cv-ctls:focus-within,
-.cv-ctls.open { opacity: 1; }
+.vt:hover .vt-ctls,
+.vt-ctls:focus-within,
+.vt.menu-open .vt-ctls { opacity: 1; }
 .cv-ctl {
   display: grid; place-items: center; width: 34px; height: 34px; padding: 0;
   border: none; border-radius: 10px; cursor: pointer;
@@ -1850,15 +2020,15 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .cv-ctl:hover { background: rgba(28, 34, 42, .86); }
 .cv-ctl:active { transform: scale(.94); }
 .cv-ctl svg { width: 17px; height: 17px; }
-/* Your own share tile is small; its menu button sits in the corner and shows on hover. */
-.self-tile { position: relative; }
-.selfscr-menu {
-  position: absolute; top: 6px; right: 6px; z-index: 3;
-  width: 26px; height: 26px; border-radius: 8px;
-  opacity: 0; transition: opacity .16s ease;
+.vt-thumb .vt-ctls { top: 6px; right: 6px; gap: 4px; }
+.vt-thumb .cv-ctl { width: 26px; height: 26px; border-radius: 8px; }
+.vt-thumb .cv-ctl svg { width: 14px; height: 14px; }
+@media (hover: none), (pointer: coarse) {
+  .vt-main .vt-ctls { opacity: 1; }
+  .vt-thumb .vt-ctls { display: none; }
+  .vt .cv-ctl { width: 40px; height: 40px; border-radius: 12px; }
+  .vt .cv-ctl svg { width: 19px; height: 19px; }
 }
-.selfscr-menu svg { width: 14px; height: 14px; }
-.self-tile:hover .selfscr-menu, .selfscr-menu:focus-visible, .selfscr-menu.open { opacity: 1; }
 /* The avatar's dots sit just off its edge rather than on it — the avatar is a big
    coloured circle and a button inside it reads as part of the picture. */
 .call-avwrap { position: relative; display: inline-flex; }
@@ -1871,38 +2041,30 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .av-menu:hover { background: var(--panel); }
 .av-menu svg { width: 15px; height: 15px; }
 
-/* Fullscreen: the stream leaves the call layout and covers everything. Above the call
-   UI (60) and its dialogs' backdrop, below the popover so the menu still works. */
+/* Fullscreen: the stage leaves the call layout and covers everything; the expanded tile
+   is the whole screen (its picture letterboxed inside) and the other streams sit small
+   over its corner. Above the call UI (60) and its dialogs' backdrop, below the popover so
+   the menu still works. What is pinned to the screen's edges keeps clear of a phone's
+   system bars. */
 .call-video.full {
   position: fixed; inset: 0; z-index: 68;
-  width: 100vw; height: 100vh; background: #000; gap: 0; padding: 0;
+  width: 100vw; height: 100vh; padding: 0; background: #000;
+  pointer-events: auto;
 }
-.call-video.full .cv-screen { width: 100%; height: 100%; object-fit: contain; }
-.call-video.full.both .cv-camera {
-  position: absolute; right: 18px; bottom: 18px; width: 20%; max-width: 300px;
-  border-radius: 12px; box-shadow: var(--shadow);
+.call-video.full .vt-main { border-radius: 0; box-shadow: none; }
+.call-video.full .vt-main .vt-ctls {
+  top: calc(16px + env(safe-area-inset-top, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  opacity: 1;
 }
-.call-video.full .cv-ctls { top: 16px; right: 16px; opacity: 1; }
-/* Your own share preview, expanded from its own menu.
-   The class goes on the PiP *wrapper*, not the tile: the wrapper carries the drag
-   transform, and a `position: fixed` descendant of a transformed element is positioned
-   against that element rather than the viewport — so styling the tile alone produced a
-   "fullscreen" the size of the little corner preview. Clearing the transform here is
-   what makes the fixed positioning mean the screen. */
-.call-self.selffull {
-  position: fixed; inset: 0; z-index: 68;
-  width: 100vw; height: 100vh; transform: none !important;
-  align-items: stretch; gap: 0; cursor: default; background: #000;
+.call-video.full .vt-main .vt-tag {
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
 }
-.call-self.selffull .self-tag { display: none; }
-/* One tile at a time up there: the camera PiP would otherwise squash in beside it. */
-.call-self.selffull #self-cam { display: none; }
-.call-self.selffull .self-tile.full {
-  width: 100%; height: 100%; max-width: none; border-radius: 0; background: #000;
+.call-video.full .vt-main .vt-reach, .call-video.full .vt-main .vt-flag {
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  top: calc(16px + env(safe-area-inset-top, 0px));
 }
-.call-self.selffull .self-tile.full canvas { width: 100%; height: 100%; object-fit: contain; }
-.call-self.selffull .selfscr-menu { top: 16px; right: 16px; width: 34px; height: 34px; opacity: 1; }
-.call-self.selffull .selfscr-menu svg { width: 17px; height: 17px; }
 
 /* The peer's avatar inside the control bar: the always-reachable home for the voice
    menu, since the big avatar on the idle card is hidden behind any video. */
@@ -1946,10 +2108,13 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .volrow:hover { background: var(--panel); }
 .volrow.danger { color: var(--danger); }
 .volrow svg { width: 16px; height: 16px; flex: none; }
-.volrow span { flex: 1 1 auto; }
-/* The longest label is "Unmute voice audio"; it has to stay on one line next to the
+/* Only the label takes the row's spare width. A bare `.volrow span` here also matched
+   the switch, and outranked its own `flex: none`: the pill grew with whatever the label
+   left over, so a short label drew a wide track with a small knob — a slider, not a
+   switch.
+   The longest label is "Unmute voice audio"; it has to stay on one line next to the
    switch or the row grows and the menu jumps height as you toggle it. */
-.volrow > span:not(.volcheck) { white-space: nowrap; }
+.volrow > span:not(.volcheck) { flex: 1 1 auto; white-space: nowrap; }
 /* The checkbox: a Discord-ish pill that fills when on. */
 .volcheck {
   flex: none; width: 34px; height: 20px; border-radius: 999px;
@@ -2008,4 +2173,6 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 }
 /* Muted: the slider stays readable but stops claiming to be doing anything. */
 .volslider.off { opacity: .45; }
+/* A line that only informs (who can see our share in a group call). */
+.volnote { margin: 0; padding: 2px 10px 6px; font-size: 12.5px; line-height: 17px; color: var(--muted); }
 .volmenu hr { height: 1px; margin: 5px 8px; border: none; background: var(--line-2); }

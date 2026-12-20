@@ -17,6 +17,10 @@ pub async fn set_msg_pinned(
     pin: bool,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
+    let was = s
+        .history
+        .message(peer.trim(), msg_id.trim())
+        .map(|m| m.pinned);
     if !s.history.set_msg_pinned(peer.trim(), msg_id.trim(), pin) {
         return Err("no such message".into());
     }
@@ -25,12 +29,19 @@ pub async fn set_msg_pinned(
     if peer.trim() == NOTE_TO_SELF_PEER {
         return s.persist();
     }
+    // Undo the local flip when the sync cannot be sent: a pin only one side has is
+    // exactly what this command exists to prevent.
+    let undo = |s: &mut Session| {
+        if let Some(was) = was {
+            s.history.set_msg_pinned(peer.trim(), msg_id.trim(), was);
+        }
+    };
     let client = s.client.clone().ok_or("not configured")?;
     let contact = contact_for(username.trim(), peer.trim());
     if s.multi_device {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
-        let fan = client
+        let fan = match client
             .prepare_pin_fanout(
                 account,
                 &mut sess.history,
@@ -39,28 +50,31 @@ pub async fn set_msg_pinned(
                 pin,
             )
             .await
-            .map_err(|e| e.to_string())?;
-        // Same durability shape as reactions: self-sync copies ride the outbox (due
-        // immediately), recipient copies post now.
-        let deferred = !fan.deferred.is_empty();
-        if deferred {
-            sess.history.outbox_push(fan.deferred.clone(), now_secs());
-        }
+        {
+            Ok(fan) => fan,
+            Err(e) => {
+                undo(sess);
+                return Err(e.to_string());
+            }
+        };
+        // Same durability shape as reactions: every copy — the peer's and our own
+        // devices' — is queued in the outbox and persisted before anything is posted,
+        // so a pin made offline is delivered later rather than lost.
+        let mut queued = fan.immediate;
+        queued.extend(fan.deferred);
+        sess.history.outbox_push(queued, now_secs());
         sess.persist()?;
         drop(s);
-        client
-            .post_envelopes(&fan.immediate)
-            .await
-            .map_err(|e| e.to_string())?;
-        if deferred {
-            spawn_outbox_drain(state.inner.clone(), client.clone(), 0);
-        }
+        spawn_outbox_drain(state.inner.clone(), client.clone(), 0);
     } else {
         let account = s.account.as_mut().ok_or("locked")?;
-        client
+        if let Err(e) = client
             .send_pin_msg(account, &contact, msg_id.trim(), pin)
             .await
-            .map_err(|e| e.to_string())?;
+        {
+            undo(&mut s);
+            return Err(e.to_string());
+        }
         s.persist()?;
     }
     Ok(())

@@ -196,3 +196,91 @@ fn whitening_makes_this_worse_not_better() {
          if that changed, re-run the sweep and revisit WHITENING"
     );
 }
+
+/// Speech with silence in it — *exact* silence, which is what a far end that is muted,
+/// noise-gated or between words delivers, and what playout writes when its queue runs
+/// dry. A fifth of a second of talk, most of a second of nothing, with a burst of talk
+/// placed in the middle of the stretch starting at `at`.
+fn gated(seed: u32, n: usize, at: usize) -> Vec<f32> {
+    const PERIOD: usize = 43_200;
+    const TALK: usize = 9_600;
+    let mut v = voiceish(seed, n);
+    let shift = PERIOD - (at + (WIN - TALK) / 2) % PERIOD;
+    for (i, s) in v.iter_mut().enumerate() {
+        if (i + shift) % PERIOD >= TALK {
+            *s = 0.0;
+        }
+    }
+    v
+}
+
+/// The reported fault, at the estimator: speech with gaps in it sent the answer to the
+/// wrong lag. Every lag's correlation is divided by the energy of the reference window
+/// that lag read — and a window that is mostly silence has almost none, so whatever
+/// little correlation it had was divided by next to nothing and won, by a margin that
+/// read as certainty. Every other test here probes with stationary noise, which has no
+/// quiet windows to be fooled by.
+#[test]
+fn speech_with_silences_in_it_is_not_located_in_the_silence() {
+    let fft = Fft::new(N);
+    for lag in [2_000usize, 9_000, 18_000, 23_000] {
+        let total = WIN + MAX_LAG + lag + 16;
+        let start = MAX_LAG - lag;
+        // The capture window hears one burst of talk; most other lags are silence.
+        let play = gated(7, total, start);
+        let mut game = Noise(31);
+        let reference: Vec<f32> = play[..WIN + MAX_LAG].to_vec();
+        let capture: Vec<f32> = (0..WIN)
+            .map(|i| 0.5 * play[start + i] + 0.05 * game.next())
+            .collect();
+        let e = estimate(&fft, &capture, &reference, MAX_LAG).expect("no estimate");
+        eprintln!(
+            "gated speech, lag {lag}: found {} corr {:.3} peak {:.2}x",
+            e.lag, e.sharpness, e.dominance
+        );
+        assert_eq!(e.lag, lag, "located the echo at {} instead of {lag}", e.lag);
+        assert!(e.dominance > 1.5, "peak only {:.2}x its rival", e.dominance);
+    }
+}
+
+/// The other half, and the one that failed in the field: capture windows that hold
+/// little or none of the echo — the far end was between words while they were recorded
+/// — against a reference whose other windows are mostly silence too. There is nothing
+/// much to find, and the estimator used to find it anyway: at a lag whose window was
+/// nearly empty, with a peak eight times its rival. A confident wrong lock is the worst
+/// answer there is — it subtracts nothing, and it stops the search for the right one.
+/// Being unsure is allowed; being sure and wrong is not.
+#[test]
+fn an_answer_given_with_confidence_is_the_right_one() {
+    let fft = Fft::new(N);
+    for lag in [2_000usize, 9_000, 18_000, 23_000] {
+        let total = WIN + MAX_LAG + lag + 16;
+        let start = MAX_LAG - lag;
+        // The same talk-and-silence, wherever its bursts happen to fall.
+        let mut play = voiceish(7, total);
+        for (i, s) in play.iter_mut().enumerate() {
+            if i % 43_200 >= 9_600 {
+                *s = 0.0;
+            }
+        }
+        let mut game = Noise(31);
+        let reference: Vec<f32> = play[..WIN + MAX_LAG].to_vec();
+        let capture: Vec<f32> = (0..WIN)
+            .map(|i| 0.5 * play[start + i] + 0.2 * game.next())
+            .collect();
+        let Some(e) = estimate(&fft, &capture, &reference, MAX_LAG) else {
+            continue;
+        };
+        eprintln!(
+            "talk and silence, lag {lag}: found {} corr {:.3} peak {:.2}x",
+            e.lag, e.sharpness, e.dominance
+        );
+        // 1.5 is the suppressor's own bar for believing a peak (`PEAK_DOMINANCE`).
+        assert!(
+            e.dominance < 1.5 || e.lag == lag,
+            "sure of an echo at {} when it is at {lag} (peak {:.2}x its rival)",
+            e.lag,
+            e.dominance
+        );
+    }
+}

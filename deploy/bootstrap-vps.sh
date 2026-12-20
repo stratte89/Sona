@@ -137,8 +137,16 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT
 
-say "installing sona-auditor.service (co-located smoke witness → 127.0.0.1:5002)"
-cat > /etc/systemd/system/sona-auditor.service <<'UNIT'
+say "installing sona-auditor.service (co-located smoke witness → https://$DOMAIN)"
+# The access token for a private relay (ACCESS_MODE=token/stealth), in a root-only file of
+# its own so the auditor never sees the relay's other secrets. Left empty here: put the
+# same token as RELAY_ACCESS_TOKENS in it when you turn a private mode on, and update it
+# when the token is rotated — without it the relay answers the auditor 401.
+if [[ ! -f /etc/sona/auditor.env ]]; then
+	install -m 600 -o root -g root /dev/null /etc/sona/auditor.env
+	echo "SONA_ACCESS_TOKEN=" > /etc/sona/auditor.env
+fi
+cat > /etc/systemd/system/sona-auditor.service <<UNIT
 [Unit]
 Description=Sona Key Transparency auditor (co-located smoke witness)
 After=network-online.target sona-relay.service
@@ -146,10 +154,13 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/sona-auditor
-# Co-located witness talks to the relay directly over loopback (no TLS round-trip). This
-# catches local accidents (bad restore, disk corruption); it is NOT independent witnessing.
-# Run a SECOND auditor on another machine with SONA_KT_PUBKEY pinned — see RUNBOOK.
-Environment=SONA_RELAY_URL=http://127.0.0.1:5002
+# Co-located witness. It goes through Caddy, not straight to the relay's port: in PROD the
+# relay meters the KT reads per client address and refuses (403) a request that carries no
+# X-Real-IP, which only the proxy sets. This catches local accidents (bad restore, disk
+# corruption); it is NOT independent witnessing. Run a SECOND auditor on another machine
+# with SONA_KT_PUBKEY pinned — see RUNBOOK.
+Environment=SONA_RELAY_URL=https://$DOMAIN
+EnvironmentFile=-/etc/sona/auditor.env
 Environment=AUDITOR_STATE=/var/lib/sona-auditor/sona-auditor.json
 Environment=AUDITOR_INTERVAL_SECS=300
 

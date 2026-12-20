@@ -637,7 +637,8 @@ mod desktop {
 
     /// Test-only keyguard, so the answer gate A-19 added is reachable from the host suites.
     /// The state it turns on is a *device* state, not something a session can hold, and it
-    /// is the one no host test could describe before.
+    /// is the one no host test could describe before. One per process, like the device's:
+    /// a test that sets or reads it holds `test_device::take`.
     #[cfg(test)]
     pub mod keyguard {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -645,10 +646,12 @@ mod desktop {
         static LOCKED: AtomicBool = AtomicBool::new(false);
 
         pub fn locked() -> bool {
+            crate::test_device::check("reading the test keyguard");
             LOCKED.load(Ordering::SeqCst)
         }
 
         pub fn set(locked: bool) {
+            crate::test_device::check("setting the test keyguard");
             LOCKED.store(locked, Ordering::SeqCst);
         }
     }

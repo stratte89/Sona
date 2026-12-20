@@ -1,4 +1,8 @@
 use super::*;
+use std::sync::Arc;
+
+use crate::db::queue::{After, Lost, Op};
+use crate::store::Durable;
 
 /// Why a message did or did not earn a push wake (E-10).
 ///
@@ -94,6 +98,7 @@ pub(crate) async fn send_message(
     headers: HeaderMap,
     Json(mut env): Json<Envelope>,
 ) -> Response {
+    crate::reqlog::entered();
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
@@ -103,37 +108,63 @@ pub(crate) async fn send_message(
     // that sends `expires_at: None` gets the default ceiling, not an immortal message.
     env.expires_at = Some(crate::store::clamp_expiry(t, env.expires_at));
 
-    // Collect any live delivery channels for the recipient while holding the lock,
-    // then release it before doing the (async) sends. If the recipient is offline and
-    // has a push subscription, claim a per-class (debounced) wake slot under the same
-    // lock — see `claim_wake`.
+    // Under the lock: queue the message in memory, decide the wake, and hand the matching
+    // database writes — with the live frames to send once they are committed — to the
+    // queue's writer, in the order the memory changed (`db::queue`). The commit itself
+    // is waited for after the lock is released: one sender's disk sync no longer holds
+    // every other request.
     let wake_class = env.wake;
     let recipient = env.to.clone();
-    let (live_senders, wake) = {
-        let mut inner = state.inner.lock().unwrap();
-        if !inner.rate.check(&key, t) {
-            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    let msg_id = env.msg_id.clone();
+    let (committed, wake, durable) = 'locked: {
+        let mut inner = state.lock_inner();
+        if let Err(wait) = inner.msg_rate.admit(&key, t) {
+            return super::rate_limited(wait);
+        }
+        // The bytes are what fill memory and disk; the count above is sized for chatting.
+        let bytes = crate::store::envelope_bytes(&env) as u64;
+        if let Err(wait) = inner.msg_bytes.admit(&key, bytes, t) {
+            return super::too_many(wait, "message byte budget exceeded");
         }
         let to = env.to.clone();
-        let evicted = match inner.store.enqueue(env.clone(), t) {
-            Ok(s) if s.stored => s.evicted,
+        let (evicted, durable) = match inner.store.enqueue(env.clone(), t) {
+            Ok(s) if s.stored => (s.evicted, s.durable.expect("a stored message's durability")),
             // Idempotent: the relay already holds this exact message (an at-least-once
             // retry after a lost ACK) or it arrived already-expired. Success, but there
-            // is nothing new to persist, deliver live, or wake for — the first arrival
-            // did all that. Returning 200 here is what stops the sender showing "Not
-            // sent" for a message the recipient already received.
-            Ok(_) => return StatusCode::ACCEPTED.into_response(),
+            // is nothing new to deliver live or wake for — the first arrival did that.
+            // Returning 202 here is what stops the sender showing "Not sent" for a
+            // message the recipient already received. But not before the held copy is on
+            // disk: its first arrival may still be waiting for its commit (and is not
+            // answered until then), so the held copy is written again — `INSERT OR
+            // IGNORE`, nothing changes once the row is there — and the retry is answered
+            // once that is committed. If this write is the one that makes it durable (the
+            // first one failed), it is the one that hands it to the sockets.
+            //
+            // A late copy of a message its recipient already took, or one that arrived
+            // expired, holds nothing — but is answered behind the writer all the same, as
+            // a held copy is: were it answered at once, the answer's timing would tell
+            // anyone who knows a mailbox and a message id whether its owner took it.
+            Ok(_) => {
+                let held = inner
+                    .store
+                    .held(&to, &env.msg_id)
+                    .map(|(held, durable)| (held.clone(), durable.clone()));
+                let Some((held, durable)) = held else {
+                    let committed = inner.queue(Vec::new(), None, true);
+                    break 'locked (committed, None, None);
+                };
+                durable.rewrite();
+                let live = inner.live.get(to.as_str()).cloned().unwrap_or_default();
+                let op = Op::Insert {
+                    expires_at: held.expires_at,
+                    env: held.clone(),
+                };
+                let after = deliver(held, durable.clone(), live);
+                let committed = inner.queue(vec![op], Some(after), true);
+                break 'locked (committed, None, Some(durable));
+            }
             Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         };
-        // Persist the queued message (envelope encrypted at rest) for offline durability,
-        // and drop anything the mailbox shed to make room for it (SP-03) — otherwise a
-        // restart reloads exactly the backlog the eviction was there to bound.
-        if let Some(db) = &inner.db {
-            let _ = db.insert_message(&env, env.expires_at);
-            for msg_id in &evicted {
-                let _ = db.delete_message(to.as_str(), msg_id);
-            }
-        }
         let live = inner.live.get(to.as_str()).cloned().unwrap_or_default();
         // Each outcome is named rather than collapsed into `Option` (E-10): "nobody is
         // registered", "a subscriber is already here", and "the budget refused it" are three
@@ -151,26 +182,94 @@ pub(crate) async fn send_message(
                 },
             }
         };
-        (live, wake)
+        // Persist the queued message (envelope encrypted at rest) for offline durability,
+        // and drop anything the mailbox shed to make room for it (SP-03) — otherwise a
+        // restart reloads exactly the backlog the eviction was there to bound. One job,
+        // so one transaction.
+        let mut ops = Vec::with_capacity(1 + evicted.len());
+        ops.extend(evicted.into_iter().map(|msg_id| Op::Delete {
+            target: to.as_str().to_owned(),
+            msg_id,
+        }));
+        ops.push(Op::Insert {
+            env: env.clone(),
+            expires_at: env.expires_at,
+        });
+        // Best-effort live push, once the message is committed (as before: a recipient
+        // never holds what a crash could still take back). If the recipient is offline
+        // this is simply empty and the message waits in the store until they connect.
+        let after = deliver(env, durable.clone(), live);
+        (
+            inner.queue(ops, Some(after), true),
+            Some(wake),
+            Some(durable),
+        )
     };
-    log_wake(&recipient, wake_class, &wake, t);
-
-    // Best-effort live push. If the recipient is offline this is simply empty and the
-    // message waits in the store until they connect.
-    if !live_senders.is_empty() {
-        if let Ok(frame) = serde_json::to_string(&ServerFrame::Message { envelope: env }) {
-            for s in live_senders {
-                let _ = s.send(frame.clone());
-            }
+    let stored = match committed.wait().await {
+        // This write failed, but another write of the same copy was committed: it is held,
+        // and on disk.
+        Err(Lost) if durable.as_ref().is_some_and(|d| d.is_stored()) => Ok(()),
+        stored => stored,
+    };
+    if stored.is_err() {
+        // Not stored, so not held: it was handed to nobody, its sender is told to send it
+        // again, and memory agrees with the disk — unless another write of the same copy
+        // (a retry's) is still in flight or was committed, which then holds it.
+        if let Some(durable) = &durable {
+            state
+                .lock_inner()
+                .store
+                .drop_lost(&recipient, &msg_id, durable);
         }
     }
 
-    // Content-free wake for an offline recipient: constant per-class body,
-    // fire-and-forget. The response never waits on the push provider.
-    if let WakeDecision::Claimed(endpoint) = wake {
-        fire_wake(&state, recipient, endpoint, wake_class);
+    // `None`: a retry or an expired arrival — the first arrival did the wake.
+    if let Some(wake) = wake {
+        log_wake(&recipient, wake_class, &wake, t);
+        // Content-free wake for an offline recipient: constant per-class body,
+        // fire-and-forget. The response never waits on the push provider. Fired even if
+        // the write failed: the claim is spent, and its sender sends again at once.
+        if let WakeDecision::Claimed(endpoint) = wake {
+            fire_wake(&state, recipient, endpoint, wake_class);
+        }
     }
-    StatusCode::ACCEPTED.into_response()
+    match stored {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(Lost) => not_stored(),
+    }
+}
+
+/// The after-commit action of a write of `env`: settle its durability and, if this commit
+/// is the one that made it durable, hand it to `live` — the recipient's sockets when the
+/// write was submitted. A socket that connected later is handed it by its backlog, which
+/// hands over only what is durable by then; so each socket gets it once, and none gets a
+/// message that was not stored.
+fn deliver(
+    env: Envelope,
+    durable: Arc<Durable>,
+    live: Vec<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> After {
+    Box::new(move |stored| {
+        if !durable.settle(stored) || live.is_empty() {
+            return;
+        }
+        if let Ok(frame) = serde_json::to_string(&ServerFrame::Message { envelope: env }) {
+            for s in live {
+                let _ = s.send(frame.clone());
+            }
+        }
+    })
+}
+
+/// The message could not be written to disk (a failing disk; the writer said why): not
+/// acknowledged, so the sender sends it again — and the retry stores it afresh (or, if the
+/// relay still holds it, writes the held copy again).
+fn not_stored() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "message not stored, send it again",
+    )
+        .into_response()
 }
 
 /// Control wakes allowed back to back, before the refill rate applies.
@@ -311,7 +410,7 @@ pub(crate) fn fire_wake(
             // something it never received.
             log_wake_outcome(&recipient, class, outcome);
             if outcome == crate::push::WakeOutcome::DeadToken {
-                let mut inner = state.inner.lock().unwrap();
+                let mut inner = state.lock_inner();
                 // Remove only if the row still holds this exact token (the device may
                 // have re-registered a fresh one meanwhile).
                 let stale = inner

@@ -1,7 +1,8 @@
 // ═══════════════════════════════════════════════════════════════════════════════
-// Call video tiles: the WebGL I420 painter and the per-track canvases it owns.
+// Call video: the WebGL I420 painter, and when the other person's tracks are on or off.
 // Split out of 80-calls.js, which is overlay state and button wiring — this is the
-// GPU-side paint path and shares nothing with it but `tileFor`.
+// GPU-side paint path. The tiles it paints into (which exist, where they go, which one
+// has the stage) are 86-callstage.js.
 // ═══════════════════════════════════════════════════════════════════════════════
 // ── WebGL I420 painter ────────────────────────────────────────────────────────────
 // Decoded peer frames arrive as raw I420 planes over a Tauri IPC channel; a tiny
@@ -81,9 +82,9 @@ class YuvCanvas {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w; this.canvas.height = h;
       gl.viewport(0, 0, w, h);
-      // The tile's on-screen box just changed shape, and the overlay controls sit on
-      // its corner — see positionStreamControls.
-      if (typeof positionStreamControls === 'function') positionStreamControls();
+      // The picture's aspect may have changed with its size: refit the stage (a tile's
+      // box depends on the aspect, not on the size) — see refitStage.
+      refitStage();
     }
     const ysz = w * h, csz = ysz >> 2, cw = w >> 1, ch = h >> 1;
     const planes = [[w, h, bytes.subarray(0, ysz)], [cw, ch, bytes.subarray(ysz, ysz + csz)],
@@ -105,14 +106,25 @@ class YuvCanvas {
     this.canvas.height = 1;
     this.gl.viewport(0, 0, 1, 1);
   }
+  // The stream this painted has ended and its canvas is put aside for the next one (see
+  // the pool in 89-groupstage.js): the textures go too, not just the drawing buffer — a
+  // 1080p frame's planes are three megabytes of somebody's screen.
+  park() {
+    this.clear();
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
+    const one = new Uint8Array(1);
+    this.tex.forEach((t, i) => {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 1, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, one);
+    });
+  }
 }
-const yuvTiles = {}; // track id → YuvCanvas (1 = peer camera, 2 = peer screen, 101/102 = self)
-
-function tileFor(track) {
-  const el = { 1: $('#cv-camera'), 2: $('#cv-screen'), 101: $('#cv-self-cam'), 102: $('#cv-self-scr') }[track];
-  if (!yuvTiles[track]) yuvTiles[track] = new YuvCanvas(el);
-  return { el, painter: yuvTiles[track] };
-}
+// track id → YuvCanvas (1 = peer camera, 2 = peer screen, 101/102 = self, 3..16 a group
+// member's stream). Filled on first use by `tileFor` (86-callstage.js), which owns the
+// canvases these paint into.
+const yuvTiles = {};
 
 // Wipe every tile. Hiding one is not enough: a hidden canvas keeps the last frame it
 // was given, so the next thing to reveal it shows the *previous* call's picture — which
@@ -130,61 +142,71 @@ function clearTiles() {
 // ignored until the peer says it is on again — an explicit `peer_track on` clears it
 // immediately, and the window is only a backstop for the case where that is late too.
 const OFF_GUARD_MS = 1500;
-// How long a visible tile may go without a frame before it is taken down anyway. Well
-// past any real gap: the sender paces screen video at 20 fps and camera at 30, so even a
-// heavily governed share is tens of frames inside this.
-const STALE_TILE_MS = 2500;
+// How long a visible tile may go without a frame before it is taken down anyway.
+//
+// Long, and on purpose just behind the backend's own last resort (PEER_TRACK_TIMEOUT in
+// client-core's media.rs, 40 s — which arrives here as a `peer_track off` and takes the
+// tile down the proper way). A track that is *on* can be silent for a good while with
+// nothing wrong: a sender steering by the voice holds its video while a queue drains,
+// rests for up to half a minute at a time on a link too small for it, and sends one
+// frame every two seconds while it cannot hear back. This used to be 2.5 s, from when
+// video came at a fixed rate whatever the link; at that, every one of those designed
+// pauses hid the picture, dropped the next second and a half of frames, and told the
+// rest of the UI the peer had stopped sharing while the backend still said they had not.
+const STALE_TILE_MS = 45000;
+// Keyed by channel id: the peer's 1 and 2, and a group member's 3..16 as they come.
 const trackOffAt = { 1: 0, 2: 0 };
 const lastFrameAt = { 1: 0, 2: 0 };
+
+// A group member's stream, as the media channel numbers it (the shell gives each member's
+// stream one of these for the call; 1/2 and 101/102 keep their 1:1 meaning).
+const isGroupId = (id) => id >= 3 && id <= 16;
 
 // Take down any tile that has stopped receiving. The off signals remain the fast path —
 // this only catches the case where one never arrives.
 function reapStaleTiles() {
-  if (callUi.mode !== 'connected') return;
-  for (const track of [1, 2]) {
-    const el = { 1: $('#cv-camera'), 2: $('#cv-screen') }[track];
-    if (el.hidden) continue;
+  // With the call in its own window no frame comes here, and none is missed.
+  if (callUi.mode !== 'connected' || callUi.away) return;
+  if (callUi.group) groupTick(); // members gone too long to keep waiting for (90)
+  for (const track of [1, 2, ...Object.keys(vtileOf).map(Number).filter(isGroupId)]) {
+    if (!vtileOf[track].live) continue; // (not tileFor: that would make a painter for nothing)
     const last = lastFrameAt[track] || 0;
-    if (last && Date.now() - last > STALE_TILE_MS) trackWentOff(track);
+    if (!last || Date.now() - last <= STALE_TILE_MS) continue;
+    // A group member's silent stream hides but stays theirs: no event will name it again.
+    if (isGroupId(track)) groupStreamStale(track);
+    else trackWentOff(track);
   }
 }
 function offGuardActive(track) {
   const t = trackOffAt[track] || 0;
   return t !== 0 && Date.now() - t < OFF_GUARD_MS;
 }
-function trackWentOff(track) {
+// `soon`: from the frame path, which must not lay the stage out itself (see onMediaFrame).
+function trackWentOff(track, soon) {
+  // A group member's stream goes the way their tile came: see 89-groupstage.js.
+  if (isGroupId(track)) { groupMarkerOff(track, soon); return; }
   trackOffAt[track] = Date.now();
-  const { el, painter } = tileFor(track);
-  el.hidden = true;
+  // Announced twice (see above), so the second time is usually a no-op for the stage.
+  const changed = setTileLive(vtileOf[track], false);
   // Drop the picture as well as the tile: a hidden canvas keeps its last frame, and that
   // frame is somebody's screen sitting in GPU memory after they stopped sharing it.
-  painter.clear();
+  if (yuvTiles[track]) yuvTiles[track].clear();
   // The track is off, so the flags that describe it must say so too.
   //
   // Taking the tile down without this was worse than the bug it fixed: the watchdog hid a
   // stopped share correctly, `peerScr` stayed true because the control message it depends
   // on never arrived, and the share button stayed greyed out for the rest of the call —
-  // nobody could share at all. Whatever evidence is good enough to remove the picture is
+  // nobody could share at all (back when only one person could). Whatever evidence is good enough to remove the picture is
   // good enough to update the state behind it.
   if (track === 1) callUi.peerCam = false;
   if (track === 2) callUi.peerScr = false;
-  updateVideoStage();
+  if (changed) {
+    if (soon) stageSoon(true);
+    else updateVideoStage();
+  }
   setCallButtons();
 }
 function trackCameOn(track) {
   trackOffAt[track] = 0;
   lastFrameAt[track] = Date.now(); // don't reap a track that has only just been announced
-}
-
-// Show the video stage when any peer tile is live; drop back to the avatar card
-// when both are off.
-function updateVideoStage() {
-  const cam = !$('#cv-camera').hidden, scr = !$('#cv-screen').hidden;
-  $('#call-video').hidden = !(cam || scr);
-  $('#callui').classList.toggle('has-video', cam || scr);
-  $('#call-video').classList.toggle('both', cam && scr);
-  // The bubble shows the peer's video when there is one, the avatar otherwise.
-  $('#cm-avatar').hidden = cam || scr;
-  // Overlay controls (three dots / fullscreen) follow the picture they belong to.
-  if (typeof syncCallMenus === 'function') syncCallMenus();
 }

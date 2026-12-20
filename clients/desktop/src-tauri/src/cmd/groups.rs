@@ -220,7 +220,7 @@ pub async fn group_thread(
         GroupMsgView {
             msg_id: m.msg_id.clone(),
             body: m.body.clone(),
-            sent_at: m.sent_at,
+            sent_at: m.shown_at(),
             delete_at: m.delete_at,
             sender_name: name_of(&sender),
             mine,
@@ -282,6 +282,7 @@ pub async fn group_thread(
             .filter(|m| m.pinned && !m.system)
             .map(to_view)
             .collect(),
+        call_running: !g.left && crate::call::group_seen::running(s, &group_id).is_some(),
     })
 }
 
@@ -308,6 +309,20 @@ pub(crate) async fn send_group_inner(
     if text.trim().is_empty() {
         return Err("empty message".into());
     }
+    // In order behind this group's earlier sends, with the members' KT resolves made
+    // before the session lock (see `cmd::patient`).
+    let _turn = cmd::patient::conversation_turn(&format!("g:{group_id}")).await;
+    let members: Vec<String> = {
+        let s = inner.lock().await;
+        s.history
+            .group(&group_id)
+            .map(|g| group_from_record(&group_id, g).members)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.username)
+            .collect()
+    };
+    cmd::patient::warm_routes(inner, members).await;
     let mut s = inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
     let g = s.history.group(&group_id).ok_or("no such group")?;
@@ -346,8 +361,8 @@ pub(crate) async fn send_group_inner(
     let (msg_id, sent_at) = if s.multi_device {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_multi(
+        let (msg_id, sent_at, members, own) = client
+            .prepare_group_text_fanout(
                 account,
                 &mut sess.history,
                 &group,
@@ -356,7 +371,30 @@ pub(crate) async fn send_group_inner(
                 false,
             )
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        // Our own devices' copies only once the members' are in: none of our devices may
+        // show as sent what the group never got. Each waits in its place, in the order
+        // sealed: in its device's line, or — where the outbox still holds something for
+        // that device (a 1:1 message's copy waiting out its jitter) — held in the outbox
+        // behind it, never around it (`Client::own_copies_in_order`).
+        let (own, held) =
+            client.own_copies_in_order(&mut sess.history, own, cmd::patient::hold_until());
+        // Sealing advanced the ratchets: persist, then post with the lock released, through
+        // the relay's rate refusals.
+        if let Err(e) = sess.persist() {
+            for env in &held {
+                sess.history.outbox_ack(env);
+            }
+            return Err(e);
+        }
+        drop(s);
+        let posted = client.post_envelopes_patient_then(&members, &own).await;
+        if !held.is_empty() {
+            cmd::patient::settle_held_copies(inner, &client, &held, posted.is_ok()).await;
+        }
+        posted.map_err(|e| e.to_string())?;
+        s = inner.lock().await;
+        (msg_id, sent_at)
     } else {
         let expire = Some(s.history.group_timer(&group_id).unwrap_or(0));
         let account = s.account.as_mut().ok_or("locked")?;

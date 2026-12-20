@@ -160,7 +160,21 @@ pub struct StoredMessage {
     pub direction: Direction,
     /// For a text message, the text. For an attachment, the filename (see `attachment`).
     pub body: String,
+    /// When the sending device says it sent this, on that device's clock. It travels
+    /// inside the message and is what disappearing timers count from on every side; it is
+    /// NOT what orders a thread (see [`History::apply_at`]) — clocks of different
+    /// devices do not agree.
     pub sent_at: u64,
+    /// This device's clock when the message was recorded here: its arrival for anything
+    /// that came from another device, the send time for a message sent from this one.
+    /// `0` = recorded by a build that did not keep it.
+    #[serde(default)]
+    pub received_at: u64,
+    /// The identity key of the device that sent it, when it came from another device
+    /// (`None` = sent from this one, or recorded by a build that did not keep it). Lets
+    /// one device's messages keep that device's own order when they arrive out of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
     /// Unix time after which this message must be deleted on both sides. `None` when the
     /// conversation's disappearing timer was off at send time.
     pub delete_at: Option<u64>,
@@ -199,6 +213,30 @@ pub struct StoredMessage {
     /// Forwarded from another conversation (drives the "Forwarded" tag).
     #[serde(default)]
     pub forwarded: bool,
+}
+
+impl StoredMessage {
+    /// The time to print for this message: the sender's own time, but never later than it
+    /// reached this device — a sender whose clock runs ahead must not show a message from
+    /// the future. (A clock that runs behind still shows its earlier time: that is what
+    /// the sender's device said, and a message held up in a backlog keeps the time it was
+    /// written rather than the time it was fetched.)
+    pub fn shown_at(&self) -> u64 {
+        match self.received_at {
+            0 => self.sent_at,
+            r => self.sent_at.min(r),
+        }
+    }
+
+    /// When this message reached this device, on this device's clock — what "most
+    /// recent" means across conversations. Falls back to the sender's time for a message
+    /// recorded before arrival times were kept.
+    pub fn arrived_at(&self) -> u64 {
+        match self.received_at {
+            0 => self.sent_at,
+            r => r,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -246,6 +284,10 @@ pub struct HeldGroupEvent {
     /// OUR receive time (unix secs) — TTL anchor, so relay queueing never eats the window.
     pub received_at: u64,
     pub content: HeldGroupContent,
+    /// The sending device's identity key, so a released message keeps that device's
+    /// order against its later ones (`None` when held by an older build).
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 /// The content shapes that can sit in quarantine (mirrors the group content arms of

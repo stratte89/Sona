@@ -312,7 +312,7 @@ async fn burst_of_messages_survives_lock_guarded_delivery_loop() {
                     }
                     Some(ack_msg_id)
                 }
-                client_core::Decoded::Ignore { ack_msg_id } => ack_msg_id,
+                client_core::Decoded::Ignore { ack_msg_id, .. } => ack_msg_id,
                 client_core::Decoded::Ready => None,
                 client_core::Decoded::AuthFailed => panic!("auth failed"),
                 client_core::Decoded::Revoked => panic!("device unexpectedly revoked"),

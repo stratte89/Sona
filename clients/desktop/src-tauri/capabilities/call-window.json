@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "call-window",
+  "description": "A call popped out into a window of its own (callwin). Plugin permissions: listening for events and nothing else (no dialogs, notifications or window control). The app's own commands are not scoped per window in this app (there is no app ACL manifest): the page runs the same bundled code under the same CSP and navigation guard as the main window.",
+  "windows": ["call-*"],
+  "platforms": ["linux", "windows", "macOS"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

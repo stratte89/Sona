@@ -32,7 +32,8 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
                 kind: "chat",
                 username,
                 last_body: last.map(|m| m.body.clone()).unwrap_or_default(),
-                last_ts: last.map(|m| m.sent_at).unwrap_or(0),
+                last_ts: last.map(StoredMessage::shown_at).unwrap_or(0),
+                last_arrived: last.map(StoredMessage::arrived_at).unwrap_or(0),
                 last_outgoing: matches!(last.map(|m| m.direction), Some(Direction::Outgoing)),
                 verified: pin.verified,
                 timer_secs: s.history.timer(&peer),
@@ -60,7 +61,8 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
             peer: group_id.clone(),
             username: g.name.clone(),
             last_body: last.map(|m| m.body.clone()).unwrap_or_default(),
-            last_ts: last.map(|m| m.sent_at).unwrap_or(0),
+            last_ts: last.map(StoredMessage::shown_at).unwrap_or(0),
+            last_arrived: last.map(StoredMessage::arrived_at).unwrap_or(0),
             last_outgoing: last.is_some_and(|m| group_mine(m.sender.as_deref())),
             verified: false,
             timer_secs: g.disappearing_secs,
@@ -90,7 +92,8 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
                 peer: NOTE_TO_SELF_PEER.to_string(),
                 username: NOTE_TO_SELF_PEER.to_string(),
                 last_body: last.map(|m| m.body.clone()).unwrap_or_default(),
-                last_ts: last.map(|m| m.sent_at).unwrap_or(0),
+                last_ts: last.map(StoredMessage::shown_at).unwrap_or(0),
+                last_arrived: last.map(StoredMessage::arrived_at).unwrap_or(0),
                 last_outgoing: true,
                 verified: false,
                 timer_secs: None,
@@ -111,7 +114,11 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
         }
     }
     // Pinned chats float; everything else by recency.
-    out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_ts.cmp(&a.last_ts)));
+    out.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(b.last_arrived.cmp(&a.last_arrived))
+    });
     Ok(out)
 }
 
@@ -185,19 +192,50 @@ pub async fn open_chat(
     state: tauri::State<'_, AppState>,
     username: String,
 ) -> Result<OpenChatView, String> {
+    open_chat_inner(&state.inner, username).await
+}
+
+pub(crate) async fn open_chat_inner(
+    inner: &Arc<Mutex<Session>>,
+    username: String,
+) -> Result<OpenChatView, String> {
     let username = username.trim().to_string();
     if username.is_empty() {
         return Err("enter a username".into());
     }
-    let mut s = state.inner.lock().await;
-    let client = s.client.clone().ok_or("not configured")?;
-    let known = s.history.pinned_contact_key(&username).map(str::to_string);
-    let account = s.account.as_mut().ok_or("locked")?;
-    ensure_not_self(account, &username, known.as_deref())?;
-    let my_key = account.ratchet_ref().identity_key();
-    let outcome = client
-        .add_contact_checked(account, &username, known.as_deref())
+    // The key-transparency check (and, with no session yet, the discovery) is the page's
+    // "verifying key…": the relay asked with the session lock released (see `off_lock`).
+    let (snap, known, my_key, has_session) = {
+        let s = inner.lock().await;
+        let snap = cmd::off_lock::Snapshot::take(&s)?;
+        let known = s.history.pinned_contact_key(&username).map(str::to_string);
+        let account = s.account.as_ref().ok_or("locked")?;
+        ensure_not_self(account, &username, known.as_deref())?;
+        let has_session = known
+            .as_deref()
+            .is_some_and(|k| account.ratchet_ref().has_session(k));
+        (
+            snap,
+            known,
+            account.ratchet_ref().identity_key(),
+            has_session,
+        )
+    };
+    let check = snap
+        .client
+        .check_contact(&my_key, &username, known.as_deref(), has_session)
         .await
+        .map_err(|e| e.to_string())?;
+    let mut s = inner.lock().await;
+    snap.holds(&s)?;
+    if s.history.pinned_contact_key(&username) != known.as_deref() {
+        // Accepted or verified on another screen meanwhile: this answer is about the old pin.
+        return Err("this contact changed while it was being checked — open the chat again".into());
+    }
+    let account = s.account.as_mut().ok_or("locked")?;
+    let outcome = snap
+        .client
+        .finish_contact_check(account, check)
         .map_err(|e| e.to_string())?;
     if let ContactOutcome::New(c) | ContactOutcome::Unchanged(c) = &outcome {
         if c.identity_key == my_key {
@@ -324,18 +362,31 @@ pub(crate) async fn send_inner(
     if text.trim().is_empty() {
         return Err("empty message".into());
     }
+    // This conversation's sends are sealed and posted in the order they were made: the
+    // waits below (contact discovery, rosters, a refusal for rate) happen with the session
+    // lock released, and a later send must not overtake one still waiting there. Sends to
+    // other conversations do not wait behind it (`cmd::patient`).
+    let _turn = cmd::patient::conversation_turn(&format!("u:{username}")).await;
+    let client = {
+        let s = inner.lock().await;
+        if s.history
+            .contacts()
+            .iter()
+            .any(|(u, p)| u == &username && p.blocked)
+        {
+            return Err("contact is blocked — unblock them in chat settings first".into());
+        }
+        s.client.clone().ok_or("not configured")?
+    };
+    // A live ratchet session skips the network; otherwise a KT-verified discovery runs,
+    // with the session lock released. Also rejects sending to ourselves.
+    let contact: Contact = resolve_call_contact(inner, &client, &username).await?;
+    // Self-heal a dead ratchet session before we seal anything to it.
+    cmd::session_heal::auto_reset_if_dead(inner, &contact.username, &contact.identity_key).await;
     let mut s = inner.lock().await;
-    let client = s.client.clone().ok_or("not configured")?;
-    if s.history
-        .contacts()
-        .iter()
-        .any(|(u, p)| u == &username && p.blocked)
-    {
-        return Err("contact is blocked — unblock them in chat settings first".into());
+    if !is_current(&s, &client) {
+        return Err("the relay settings changed meanwhile — try again".into());
     }
-    // Fast path inside: a live ratchet session skips the network; otherwise a full
-    // KT-verified discovery runs. Also rejects sending to ourselves.
-    let contact: Contact = resolve_send_contact(&mut s, &client, &username).await?;
     // Quoting? Build the reply ref (id + short snippet) from our own copy.
     let reply = reply_to.as_deref().and_then(|id| {
         s.history.message(&contact.identity_key, id).map(|m| {
@@ -352,16 +403,28 @@ pub(crate) async fn send_inner(
     let peer = contact.identity_key.clone();
     let contact_username = contact.username.clone();
 
-    // Self-heal a dead ratchet session before we seal anything to it.
-    cmd::security::auto_reset_if_dead(&mut s, &client, &contact_username, &peer).await;
-
     // Multi-device: fan the message out to every recipient device AND our own other
     // devices (self-sync, jittered). Single-device (or an old relay): the 1:1 path.
     let (msg_id, sent_at) = if s.multi_device {
+        // The rosters (and any device session still missing) are asked of the relay with
+        // the session lock released; sealing needs no network.
+        let snap = cmd::off_lock::Snapshot::take(&s)?;
+        drop(s);
+        let reuse = client_core::Reuse::IfUnchanged;
+        let (routes, mut s) =
+            cmd::off_lock::fan_routes(inner, &snap, &contact.username, reuse).await?;
+        if s.history
+            .contacts()
+            .iter()
+            .any(|(u, p)| u == &username && p.blocked)
+        {
+            return Err("contact is blocked — unblock them in chat settings first".into());
+        }
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
         let fan = client
-            .prepare_text_fanout(
+            .prepare_text_fanout_routed(
+                &routes,
                 account,
                 &mut sess.history,
                 &contact,
@@ -369,30 +432,16 @@ pub(crate) async fn send_inner(
                 reply.clone(),
                 false,
             )
-            .await
             .map_err(|e| e.to_string())?;
         // Own-device self-sync copies go through the DURABLE outbox with their privacy
         // jitter (so the relay can't correlate the burst back to who is talking to
         // whom). Persisted before anything hits the network: an app close/kill between
         // send and jitter no longer silently desyncs the other devices' history.
-        let jitter = if fan.deferred.is_empty() {
-            None
-        } else {
-            let j = self_sync_jitter_secs();
-            sess.history
-                .outbox_push(fan.deferred.clone(), now_secs() + j);
-            Some(j)
-        };
+        let jitter = cmd::patient::queue_self_sync(sess, &fan.deferred);
         sess.persist()?;
         drop(s);
-        // Recipient copies go now.
-        client
-            .post_envelopes(&fan.immediate)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(j) = jitter {
-            spawn_outbox_drain(inner.clone(), client.clone(), j + 1);
-        }
+        // Recipient copies go now, through the relay's rate refusals.
+        cmd::patient::post_fanout(inner, &client, &fan.immediate, &fan.deferred, jitter).await?;
         (fan.msg_id, fan.sent_at)
     } else {
         // Carry the timer inside the message (Some(0) = off) — anti-race, see core docs.
@@ -404,7 +453,7 @@ pub(crate) async fn send_inner(
         s.persist()?;
         drop(s);
         client
-            .post_envelope(&prepared.envelope)
+            .post_envelope_patient(&prepared.envelope)
             .await
             .map_err(|e| e.to_string())?;
         (prepared.msg_id, prepared.sent_at)
@@ -477,162 +526,7 @@ pub async fn mark_seen(
     mark_seen_inner(&state.inner, username, peer).await
 }
 
-/// The receipt logic itself, callable without a Tauri `State` — the mark-read
-/// notification action (`notif_action`) goes through the exact same path as the UI.
-pub(crate) async fn mark_seen_inner(
-    inner: &Arc<Mutex<Session>>,
-    username: String,
-    peer: String,
-) -> Result<(), String> {
-    let (client, envelopes) = {
-        let mut s = inner.lock().await;
-        let client = s.client.clone().ok_or("not configured")?;
-        let ids = s.history.unseen_incoming_ids(peer.trim());
-        if ids.is_empty() {
-            return Ok(());
-        }
-        // Clear THIS device's unread state first and persist. The receipt to the sender is
-        // best-effort (reaching every one of their devices may need the network); the local
-        // badge must clear whether or not that send succeeds.
-        s.history.mark_seen_receipted(peer.trim(), &ids);
-        // Privacy: read receipts off ⇒ send NOTHING over the wire (no send-then-hide).
-        if !s.prefs.send_receipts {
-            return s.persist();
-        }
-        let contact = contact_for(username.trim(), peer.trim());
-        // Fan the "seen" receipt to EVERY one of the SENDER's devices (roster-resolved),
-        // plus a self-sync to our own devices. The old gate keyed this on OUR account being
-        // multi-device — so a single-device reader sent a lone receipt to just the one
-        // sender device it happened to hear from, and the sender's OTHER devices (e.g. a
-        // phone that only self-synced the outgoing copy) sat on one tick forever. What
-        // actually decides fan-out is whether the SENDER is multi-device, which the fan-out
-        // resolves. If that resolve fails (offline / stale roster) fall back to a single
-        // receipt over the live session, so it still reaches the device we have a session
-        // with instead of failing the whole call.
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
-        let envelopes = match client
-            .prepare_receipt_fanout(account, &mut sess.history, &contact, ids.clone())
-            .await
-        {
-            Ok(Some(fan)) => {
-                let mut all = fan.immediate;
-                all.extend(fan.deferred);
-                all
-            }
-            Ok(None) => Vec::new(),
-            Err(_) => client
-                .prepare_receipt(account, &contact, ids.clone(), true)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .collect(),
-        };
-        // The ratchet advanced while encrypting — persist before hitting the network.
-        sess.persist()?;
-        (client, envelopes)
-    };
-    client
-        .post_envelopes(&envelopes)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Toggle an emoji reaction on a 1:1 message: update our own copy and send the E2E
-/// reaction so the peer's copy updates too. `add` sets it, `!add` removes it.
-#[tauri::command]
-pub async fn react(
-    state: tauri::State<'_, AppState>,
-    username: String,
-    peer: String,
-    msg_id: String,
-    emoji: String,
-    add: bool,
-) -> Result<(), String> {
-    let emoji = emoji.trim().to_string();
-    if emoji.is_empty() || emoji.chars().count() > 8 {
-        return Err("bad emoji".into());
-    }
-    let mut s = state.inner.lock().await;
-    let client = s.client.clone().ok_or("not configured")?;
-    if !s.history.react(peer.trim(), msg_id.trim(), "", &emoji, add) {
-        return Err("no such message".into());
-    }
-    // Note-to-self: reactions are local bookmarks — nothing to send anywhere.
-    if peer.trim() == client_core::NOTE_TO_SELF_PEER {
-        return s.persist();
-    }
-    let contact = contact_for(username.trim(), peer.trim());
-    if s.multi_device {
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
-        let fan = client
-            .prepare_reaction_fanout(
-                account,
-                &mut sess.history,
-                &contact,
-                msg_id.trim().to_string(),
-                emoji.clone(),
-                add,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        // Self-sync copies ride the durable outbox (due immediately — reactions carry
-        // no burst-correlation jitter) so other devices converge even if we die here.
-        let deferred = !fan.deferred.is_empty();
-        if deferred {
-            sess.history.outbox_push(fan.deferred.clone(), now_secs());
-        }
-        sess.persist()?;
-        drop(s);
-        client
-            .post_envelopes(&fan.immediate)
-            .await
-            .map_err(|e| e.to_string())?;
-        if deferred {
-            spawn_outbox_drain(state.inner.clone(), client.clone(), 0);
-        }
-    } else {
-        let account = s.account.as_mut().ok_or("locked")?;
-        client
-            .send_reaction(account, &contact, msg_id.trim(), &emoji, add)
-            .await
-            .map_err(|e| e.to_string())?;
-        s.persist()?;
-    }
-    Ok(())
-}
-
-/// Toggle an emoji reaction on a group message (pairwise fan-out to each other member).
-#[tauri::command]
-pub async fn react_group(
-    state: tauri::State<'_, AppState>,
-    group_id: String,
-    msg_id: String,
-    emoji: String,
-    add: bool,
-) -> Result<(), String> {
-    let emoji = emoji.trim().to_string();
-    if emoji.is_empty() || emoji.chars().count() > 8 {
-        return Err("bad emoji".into());
-    }
-    let mut s = state.inner.lock().await;
-    let client = s.client.clone().ok_or("not configured")?;
-    {
-        let g = s.history.group(&group_id).ok_or("no such group")?;
-        crate::cmd::groups::ensure_in_group(g)?;
-    }
-    s.history
-        .react_group(&group_id, msg_id.trim(), "", &emoji, add);
-    let g = s.history.group(&group_id).ok_or("no such group")?;
-    let group = group_from_record(&group_id, g);
-    let account = s.account.as_mut().ok_or("locked")?;
-    client
-        .send_group_reaction(account, &group, msg_id.trim(), &emoji, add)
-        .await
-        .map_err(|e| e.to_string())?;
-    s.persist()
-}
+pub(crate) use super::receipts::mark_seen_inner;
 
 /// Send an ephemeral typing signal to a 1:1 peer (or an explicit stop). Best-effort and
 /// gated by the "send typing indicators" privacy setting — off ⇒ nothing goes out.
@@ -643,11 +537,25 @@ pub async fn set_typing(
     peer: String,
     typing: bool,
 ) -> Result<(), String> {
-    let mut s = state.inner.lock().await;
+    set_typing_inner(&state.inner, username, peer, typing).await
+}
+
+pub(crate) async fn set_typing_inner(
+    inner: &Arc<Mutex<Session>>,
+    username: String,
+    peer: String,
+    typing: bool,
+) -> Result<(), String> {
+    let mut s = inner.lock().await;
     if !s.prefs.send_typing {
         return Ok(());
     }
     let client = s.client.clone().ok_or("not configured")?;
+    // The relay is refusing us for rate: a typing signal would take a slot a waiting
+    // message needs. The peer's indicator lapses on its own.
+    if client.under_rate_pressure() {
+        return Ok(());
+    }
     // Only signal to a peer we already have live sessions with — never burn a one-time
     // key or run KT discovery just to say "typing". Multi-device: seal one copy per
     // recipient DEVICE with an existing session (the pinned roster), otherwise a linked
@@ -682,6 +590,9 @@ pub async fn set_group_typing(
         return Ok(());
     }
     let client = s.client.clone().ok_or("not configured")?;
+    if client.under_rate_pressure() {
+        return Ok(()); // as for 1:1 typing
+    }
     let Some(g) = s.history.group(&group_id) else {
         return Ok(());
     };

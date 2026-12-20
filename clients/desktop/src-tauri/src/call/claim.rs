@@ -40,9 +40,11 @@ pub(crate) async fn apply_answer_claim(
         // claim: the callee stamps `expires_at` from *its* clock and this is checked
         // against ours (E-14).
         crate::diag!(
-            "[call] claim REFUSED: expiry {expires_at} invalid against local now {} \
-             (clock skew between the devices?)",
-            now_secs()
+            "[call] claim REFUSED: its expiry is {}s from this device's now, outside what \
+             a live signal may carry (clock offset to relay {}s — a claim this far out \
+             means one of the two devices has no reading of the relay's clock)",
+            expires_at as i64 - now_secs() as i64,
+            client_core::relayclock::offset_secs()
         );
         return;
     }
@@ -143,6 +145,7 @@ pub(crate) async fn apply_answer_claim(
                 client_core::media::peer_supports_media2(&caps),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            call.peer_resumes = client_core::media::peer_holds_resumes(&caps);
             call.peer_device_key = sender_identity_key.clone();
             call.peer_reply_to_mailbox = claim.reply_to_mailbox.clone();
         }
@@ -160,6 +163,14 @@ pub(crate) async fn apply_answer_claim(
                 client_core::callstate::CallPhase::Winner,
                 now_secs(),
             );
+            // The winner's time to come into the room starts now (`call::ring_out`).
+            if let Some(call_id) = s.call.as_ref().map(|call| call.call_id.clone()) {
+                crate::call::ring_out::spawn_winner_join_timer(
+                    inner.clone(),
+                    client.clone(),
+                    call_id,
+                );
+            }
             winner.clone()
         }
         client_core::callstate::ClaimDecision::Duplicate(ref winner)

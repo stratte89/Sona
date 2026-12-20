@@ -29,9 +29,9 @@ pub(crate) async fn upload_sync_blob(
     let id = blobs::random_blob_id();
     let expires = t + SYNC_TTL_SECS;
 
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.rate.check(&format!("sync:{key}"), t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    let mut inner = state.lock_inner();
+    if let Err(wait) = inner.rate.admit(&format!("sync:{key}"), t) {
+        return rate_limited(wait);
     }
     if !inner.upload_bytes.charge(&key, body.len() as u64, t) {
         return (StatusCode::TOO_MANY_REQUESTS, "upload byte budget exceeded").into_response();
@@ -82,9 +82,9 @@ pub(crate) async fn put_sync_blob(
     }
     let t = now();
     let expires = t + SYNC_TTL_SECS;
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.rate.check(&format!("syncput:{key}"), t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    let mut inner = state.lock_inner();
+    if let Err(wait) = inner.rate.admit(&format!("syncput:{key}"), t) {
+        return rate_limited(wait);
     }
     if !inner.upload_bytes.charge(&key, body.len() as u64, t) {
         return (StatusCode::TOO_MANY_REQUESTS, "upload byte budget exceeded").into_response();
@@ -131,9 +131,9 @@ pub(crate) async fn download_sync_blob(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let t = now();
-    let mut inner = state.inner.lock().unwrap();
-    if !inner.rate.check(&format!("dl:{key}"), t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    let mut inner = state.lock_inner();
+    if let Err(wait) = inner.rate.admit(&format!("dl:{key}"), t) {
+        return rate_limited(wait);
     }
     let data = match &inner.db {
         Some(db) => db.get_sync(&id, t).ok().flatten(),

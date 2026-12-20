@@ -9,6 +9,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>Sona</title>
     <link rel="stylesheet" href="styles.css" />
+    <!-- A call in a window of its own, and fullscreen (91-callwin.js). -->
+    <link rel="stylesheet" href="callwin.css" />
+    <!-- Before the first paint: is this a call's own window? (00-mode.js) -->
+    <script src="js/00-mode.js"></script>
   </head>
   <body>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -72,6 +76,10 @@
           <span class="call-topname" id="call-topname">—</span>
           <span class="call-topstate" id="call-topstate">calling…</span>
         </div>
+        <!-- The call in a window of its own (91-callwin.js): offered while any camera or
+             screen share is up, ours or theirs. -->
+        <button class="call-icon" id="call-popout" aria-label="Open the call in its own window"
+                title="Open the call in its own window" data-icon="popout" hidden></button>
         <!-- Call settings: gear top-right, small modal below it (audio prefs). -->
         <button class="call-icon" id="call-gear" aria-label="Call settings" data-icon="gear" hidden></button>
       </div>
@@ -103,46 +111,52 @@
             <span class="cset-switch" aria-hidden="true"></span>
           </button>
           <p class="cset-hint">Filters background noise from your microphone. Applies instantly.</p>
+          <button class="cset-row" id="cset-ec" type="button">
+            <span>Echo cancellation</span>
+            <span class="cset-switch" aria-hidden="true"></span>
+          </button>
+          <p class="cset-hint" id="cset-ec-hint">Stops the other person hearing themselves through your speakers. Leave on unless a headset sounds wrong with it.</p>
           <button class="cset-row" id="cset-shareaudio" type="button">
             <span>Share system audio</span>
             <span class="cset-switch" aria-hidden="true"></span>
           </button>
           <p class="cset-hint" id="cset-shareaudio-hint">Include this device's sound when sharing your screen.</p>
+          <!-- System audio off: the share carries exactly the apps ticked here, and can
+               be changed while sharing. Painted by 87-shareapps.js, which paints the
+               same list into the share picker. -->
+          <div class="cset-apps" id="cset-apps" hidden>
+            <p class="sa-head">Share sound from</p>
+            <div class="sa-list" id="cset-applist" role="group" aria-label="Apps to share sound from"></div>
+            <p class="cset-hint sa-note" id="cset-apps-note"></p>
+          </div>
+          <!-- The listener's own setting, for the sound of someone else's share: how
+               much is held back before it plays. Not the voice — that keeps its own
+               short buffer whatever this says. -->
+          <label class="cset-field cset-sharebuf">
+            <span>Buffer for shared sound</span>
+            <select id="cset-sharebuf" aria-label="Buffer for shared sound">
+              <option value="0">Automatic</option>
+              <option value="150">Short — about 150 ms</option>
+              <option value="500">Long — about half a second</option>
+              <option value="1000">Longest — about a second</option>
+            </select>
+          </label>
+          <p class="cset-hint">When someone shares sound with you over a poor connection, a longer buffer smooths it out — and plays it that much later. Voices are never delayed.</p>
           <p class="cset-hint" id="cset-hw" hidden></p>
         </div>
       </div>
-      <!-- Self-view: what *you* are sending (camera / screen), PiP over the stage. -->
-      <div class="call-self" id="call-self" hidden>
-        <div class="self-tile" id="self-cam" hidden>
-          <canvas id="cv-self-cam"></canvas>
-          <span class="self-note"><span class="spinner-sm"></span>starting camera…</span>
-        </div>
-        <div class="self-tile" id="self-scr" hidden>
-          <canvas id="cv-self-scr"></canvas>
-          <span class="self-note"><span class="spinner-sm"></span>starting share…</span>
-          <!-- Your own share: nothing to turn down (it is not played back to you), so
-               this menu is stop + fullscreen and nothing else. -->
-          <button class="cv-ctl selfscr-menu" id="selfscr-menu" data-icon="dots"
-                  aria-label="Your screen share options" aria-haspopup="menu"
-                  aria-expanded="false"></button>
-        </div>
-        <span class="self-tag">You</span>
-      </div>
       <div class="call-stage" id="call-stage">
-        <!-- Peer video: screen share dominates when present, camera rides along.
-             MOVED (not duplicated) into the minimised bubble when the call is
-             collapsed — the WebGL contexts painting it survive the reparent. -->
+        <!-- Every live stream is a tile — the other person's screen and camera, and what
+             you send — built and placed by 86-callstage.js: one has the stage, the rest
+             ride in a strip. A layer over the avatar card, which stays underneath for when
+             the other person sends no video. MOVED (not duplicated) into the minimised
+             bubble when the call is collapsed — the WebGL contexts painting it survive
+             the reparent. -->
         <div class="call-video" id="call-video" hidden>
-          <canvas class="cv-tile cv-screen" id="cv-screen" hidden></canvas>
-          <canvas class="cv-tile cv-camera" id="cv-camera" hidden></canvas>
-          <!-- Overlay controls for the stream you are WATCHING. Fade in on hover (and
-               stay put on touch); the same menu opens on right-click anywhere on the
-               picture, which is where people reach for it. -->
-          <div class="cv-ctls" id="cv-ctls" hidden>
-            <button class="cv-ctl" id="cv-menu" data-icon="dots" aria-label="Stream options"
-                    aria-haspopup="menu" aria-expanded="false"></button>
-            <button class="cv-ctl" id="cv-full" data-icon="full" aria-label="Fullscreen"></button>
-          </div>
+          <!-- A group call's overflow: the streams the strip has no room for, one tap away
+               (89-groupstage.js). -->
+          <button class="vt-more" id="call-more" type="button" aria-haspopup="menu"
+                  aria-expanded="false" hidden></button>
         </div>
         <div class="call-idle" id="call-idle">
           <div class="call-avwrap">
@@ -151,6 +165,9 @@
                     aria-label="Voice options" aria-haspopup="menu"
                     aria-expanded="false" hidden></button>
           </div>
+          <!-- A group call that carries shares: everyone else in it, by name, and who is
+               sharing, reconnecting or on a version that cannot see shares (90-groupcall.js). -->
+          <ul class="call-members" id="call-members" aria-label="In this call" hidden></ul>
           <p class="call-hint">End-to-end encrypted · routed through your relay · no IP shared</p>
         </div>
       </div>
@@ -193,9 +210,21 @@
       <div class="cm-stage" id="cm-stage">
         <div class="avatar cm-avatar" id="cm-avatar">?</div>
         <button class="cm-expand" id="cm-expand" aria-label="Back to call" data-icon="expand"></button>
+        <span class="cm-reconn"><span class="spinner-sm"></span>reconnecting…</span>
+      </div>
+      <!-- The call in its own window (91-callwin.js): no picture here, only who it is with. -->
+      <div class="cm-away" id="cm-away">
+        <span class="avatar cm-awayav" id="cm-awayav">?</span>
+        <span class="cm-awayid">
+          <span class="cm-awayname" id="cm-awayname">—</span>
+          <span class="cm-awaynote"><span class="cm-awayico" data-icon="popout"></span>In its own window</span>
+          <span class="cm-awayreconn"><span class="spinner-sm"></span>Reconnecting…</span>
+        </span>
       </div>
       <div class="cm-bar">
         <span class="cm-time" id="cm-time">0:00</span>
+        <button class="cm-btn cm-back" id="cm-back" aria-label="Bring the call back here"
+                title="Bring the call back here" data-icon="popin"></button>
         <button class="cm-btn" id="cm-mute" aria-label="Mute" data-icon="mic"></button>
         <button class="cm-btn danger" id="cm-hangup" aria-label="Hang up" data-icon="phonedown"></button>
       </div>
@@ -220,6 +249,12 @@
                rather than a multi-select. -->
           <div class="sp-grid" id="sp-grid" role="radiogroup" aria-label="What to share"></div>
           <p class="sp-empty" id="sp-empty" hidden></p>
+        </div>
+        <!-- "Stream system audio" unticked: pick the apps to be heard instead. -->
+        <div class="sp-apps" id="sp-apps" hidden>
+          <p class="sa-head">Stream sound from</p>
+          <div class="sa-list" id="sp-applist" role="group" aria-label="Apps to stream sound from"></div>
+          <p class="sa-note" id="sp-apps-note"></p>
         </div>
         <div class="sp-foot">
           <button class="sp-check" id="sp-audio" type="button" role="checkbox" aria-checked="false">
@@ -284,6 +319,10 @@
             </div>
           </label>
 
+          <p class="hint" id="cx-onion-hint" hidden>Onion address: Sona reaches this relay
+            through Tor and nowhere else. Tor (or Orbot on Android) has to be running — by
+            default on 127.0.0.1:9050; a different port goes under Advanced.</p>
+
           <details class="disclosure" id="cx-adv">
             <summary>Advanced</summary>
             <label class="field">
@@ -293,6 +332,14 @@
             <p class="hint">Only needed when the relay isn't public. Whoever runs a private
               relay gives you this token — usually inside an invite QR, which fills
               everything here automatically.</p>
+            <label class="field">
+              <span>Tor / SOCKS proxy</span>
+              <input id="cx-proxy" type="text" placeholder="socks5://127.0.0.1:9050" autocomplete="off" spellcheck="false" autocapitalize="none" />
+            </label>
+            <p class="hint">Optional. Routes everything — this first connection included —
+              through a SOCKS5 proxy, so the relay never sees your address. Needed for a
+              .onion relay only when Tor is not on its default port (Tor Browser uses
+              9150).</p>
             <label class="field">
               <span>Pinned KT public key</span>
               <textarea id="cx-pin" rows="2" placeholder="base64 public key (optional — fetched on Continue)" autocomplete="off" spellcheck="false"></textarea>
@@ -890,6 +937,7 @@
           <h2 class="section-h">Updates</h2>
           <div class="card">
             <button class="rowbtn" id="se-update"><span class="rowico" data-icon="clock"></span>Check for updates<em id="se-update-state"></em></button>
+            <button class="rowbtn" id="se-crash" hidden><span class="rowico" data-icon="file"></span>Crash reports<em id="se-crash-state"></em></button>
           </div>
           <p class="hint" id="se-update-hint">Updates come from your relay operator's channel and
             are signature-verified on this device before anything installs.</p>
@@ -937,7 +985,9 @@
     <script src="js/61-updates.js"></script>
     <script src="js/62-callsettings.js"></script>
     <script src="js/63-delivery.js"></script>
+    <script src="js/64-crash.js"></script>
     <script src="js/70-applock.js"></script>
+    <script src="js/78-calltones.js"></script>
     <script src="js/79-callvideo.js"></script>
     <script src="js/80-calls.js"></script>
     <script src="js/81-callmini.js"></script>
@@ -945,6 +995,12 @@
     <script src="js/83-callmenus.js"></script>
     <script src="js/84-callunlock.js"></script>
     <script src="js/85-callhandled.js"></script>
+    <script src="js/86-callstage.js"></script>
+    <script src="js/87-shareapps.js"></script>
+    <script src="js/88-calltiles.js"></script>
+    <script src="js/89-groupstage.js"></script>
+    <script src="js/90-groupcall.js"></script>
+    <script src="js/91-callwin.js"></script>
     <script src="js/99-boot.js"></script>
   </body>
 </html>

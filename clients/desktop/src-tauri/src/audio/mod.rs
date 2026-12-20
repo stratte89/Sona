@@ -18,28 +18,72 @@
 //!   by many OEM ROMs (observed as a completely dead call), ignores the
 //!   earpiece↔speaker communication routing, and never feeds the AEC its far-end
 //!   reference.
-//! * **Desktop** — cpal capture with RNNoise (`nnnoiseless`) noise suppression,
-//!   gated by [`NOISE_SUPPRESSION`] (UI toggle, default on). Echo is structurally
-//!   rarer (headsets, distance to speakers); the platform stacks
-//!   (PipeWire/PulseAudio, CoreAudio, WASAPI voice mode) carry the AEC when speakers
-//!   are used.
+//! * **Desktop** — cpal capture, then acoustic echo cancellation ([`echo`], WebRTC's
+//!   AEC3, gated by [`ECHO_CANCELLATION`]), then RNNoise (`nnnoiseless`) noise
+//!   suppression, gated by [`NOISE_SUPPRESSION`] (both UI toggles, default on). The
+//!   canceller is ours because nothing else provides one: a cpal input stream is a
+//!   plain capture on every desktop host, with no voice processing behind it.
+//!
+//! Timing, which is the whole of whether a call sounds like one. The microphone hands
+//! over exactly fifty frames a second and the sound card takes exactly fifty a second,
+//! but the *network* delivers them in whatever clumps it feels like — so the two
+//! directions are not symmetric and must not be treated as such:
+//! * **Capture** is drained by the engine on a hard 20 ms schedule
+//!   ([`client_core::call::VoicePacer`]); depth here is insurance against a late
+//!   scheduler pass, and anything else sitting in it is latency on the way out.
+//! * **Playout** is a jitter buffer with an adaptive target depth ([`Jitter`]) —
+//!   60 ms on a clean link, up to 200 ms on one that keeps running dry, and at least a
+//!   whole device period whatever the link is doing. Below the target the device is fed
+//!   silence and the engine is told the queue is empty, which is what puts libopus'
+//!   concealment into the gap instead of a hole.
 //!
 //! Screen-share audio from the peer arrives on a second ("aux") ring as 48 kHz
-//! stereo; the playout callback downmixes and sums it with the voice stream. That
-//! same mix is published to [`crate::aec`] as the reference used to keep our own
-//! playout out of the system audio we share.
+//! stereo; the playout callback downmixes and sums it with the voice stream. It has a
+//! jitter buffer of its own ([`aux`]) — deeper than voice's, adjustable by the
+//! listener, and unable to affect the voice queue in any way. That same mix is
+//! published to [`crate::aec`] as the reference used to keep our own playout out of
+//! the system audio we share.
 //!
 //! Devices: by default the platform's own defaults, which is what most people want and
 //! what mobile has no alternative to. Desktop users can pin a specific microphone and
 //! output in the call settings ([`set_device`]); the choice is applied to the live call
 //! by rebuilding both streams, so it is auditable immediately instead of "next call".
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+use android::audio_thread;
 mod devices;
+#[cfg(not(target_os = "android"))]
+pub mod echo;
+// The microphone canceller on real devices: `#[ignore]`d, opt-in, plays noise.
+#[cfg(all(test, target_os = "linux"))]
+mod echo_live_test;
+// The peer's shared audio: its own jitter buffer, and the mixdown that steps it beside
+// voice without letting either see the other. (Not `aux.rs`: AUX is a reserved device
+// name on Windows, and a file called that cannot even be checked out there.)
+mod aux_share;
+mod jitter;
+// A device that stops calling back without an error, noticed and reopened.
+#[cfg(not(target_os = "android"))]
+mod liveness;
 pub mod probe;
 mod resample;
+// How loud the share sound plays: the 1:1 level, or a group sharer's own.
+mod share_level;
+pub use share_level::*;
+#[cfg(target_os = "windows")]
+mod timer_period;
+
+use aux_share::Mixdown;
+pub use aux_share::{set_share_buffer, SHARE_BUFFER_CHOICES, SHARE_BUFFER_MS};
+use jitter::Jitter;
 
 #[cfg(not(target_os = "android"))]
 use devices::pinned_device;
+#[cfg(not(target_os = "android"))]
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+pub(crate) use devices::playout_id;
 #[cfg(not(target_os = "android"))]
 pub use devices::{list_devices, pinned_devices, set_device, DeviceOption};
 pub(crate) use resample::Resampler;
@@ -53,14 +97,35 @@ use client_core::media::SCREEN_AUDIO_SAMPLES;
 #[cfg_attr(target_os = "android", allow(unused_imports))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-/// Frames buffered toward the sound card (~120 ms of jitter absorption) and from the mic.
-const RING_FRAMES: usize = 6;
+/// Frames buffered from the microphone (120 ms).
+///
+/// Deliberately shallow, and it is not a jitter buffer: the engine reads this on a hard
+/// 20 ms schedule ([`client_core::call::VoicePacer`]) and anything sitting here is
+/// latency on the way out. Depth is insurance against a late scheduler pass, not storage.
+const CAPTURE_RING_FRAMES: usize = 6;
 
-/// Frames the playout ring must hold before the device starts draining it (and again
-/// after any underrun). Without this cushion the callback drains the ring to empty on
-/// its very first pull and then alternates one-frame-then-silence forever — audible as
-/// a chop on every single word.
-const PLAYOUT_PREFILL: usize = 2;
+/// How much capture to keep in front of the engine after shedding a stale backlog
+/// (40 ms).
+///
+/// Not zero, and this is the send side's own small jitter buffer. The engine reads on a
+/// 20 ms wall clock and the microphone delivers on the card's period — two 50 fps
+/// streams that are never in phase — so a queue kept at nothing misses a read every time
+/// the phase wobbles, and a missed read is a frame of encoded silence spliced into the
+/// middle of a word. Two frames of slack covers any ordinary capture period, and unlike
+/// the playout side there is nothing to adapt to: the reader's rate is ours, not the
+/// network's. It rebuilds itself — the microphone keeps producing whether or not
+/// anything drained the cushion.
+const CAPTURE_CUSHION: usize = 2;
+
+/// Frames buffered toward the sound card (480 ms of headroom).
+///
+/// This is the far end's audio, and it arrives over the internet — the depth that gets
+/// *played* is [`Jitter`]'s adaptive target (60–200 ms); this is only the ceiling before
+/// the ring itself starts evicting. It was 120 ms, shared with the capture ring, and a
+/// peer whose backlog arrived in one clump had the front of it thrown away by the ring
+/// before the mixer ever saw it. Buffer the burst, then let the jitter buffer decide how
+/// much of it is worth keeping.
+const PLAYOUT_RING_FRAMES: usize = 24;
 
 /// Noise-suppression toggle (UI, default on). Desktop: gates RNNoise in the capture
 /// callback, effective immediately mid-call. Android's equivalent is the platform
@@ -68,39 +133,10 @@ const PLAYOUT_PREFILL: usize = 2;
 /// [`crate::android_media::set_voice_noise_suppression`].
 pub static NOISE_SUPPRESSION: AtomicBool = AtomicBool::new(true);
 
-/// How loud to play the **peer's shared system audio**, in percent, and whether the
-/// listener has muted it outright.
-///
-/// Not the same thing as the peer's voice, and not persisted: a share is a thing that
-/// happens during one call, so the control resets with it. The default is deliberately
-/// half — shared audio is a whole desktop's output arriving next to one person talking,
-/// and at unity it buries them. Mute is separate from the level so that un-muting
-/// returns to where the slider was rather than to the default.
-///
-/// Same 0-200 % range and the same curve as a voice
-/// ([`client_core::call::gain_factor`]): a share can be too quiet as easily as too
-/// loud, and one scale for both is one thing to learn.
-pub static SHARE_AUDIO_GAIN: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(SHARE_AUDIO_DEFAULT);
-pub static SHARE_AUDIO_MUTED: AtomicBool = AtomicBool::new(false);
-/// Half. See [`SHARE_AUDIO_GAIN`].
-pub const SHARE_AUDIO_DEFAULT: u32 = 50;
-
-/// The gain the mixer should actually apply to shared audio right now.
-pub fn share_audio_gain() -> u32 {
-    if SHARE_AUDIO_MUTED.load(Ordering::Relaxed) {
-        0
-    } else {
-        SHARE_AUDIO_GAIN.load(Ordering::Relaxed)
-    }
-}
-
-/// Reset the share controls to their defaults. Called when a call ends: these are
-/// per-call by design, and a level left over from the last call would be a surprise.
-pub fn reset_share_audio() {
-    SHARE_AUDIO_GAIN.store(SHARE_AUDIO_DEFAULT, Ordering::Relaxed);
-    SHARE_AUDIO_MUTED.store(false, Ordering::Relaxed);
-}
+/// Echo-cancellation toggle (UI, default on). Desktop only: gates [`echo::MicEcho`] in
+/// the capture callback, effective immediately mid-call. Android's canceller is the
+/// platform's own and is not optional.
+pub static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(true);
 
 /// Pinned capture/playout devices, as [`cpal::DeviceId`] strings (`"host:id"`, which is
 /// what `DeviceId`'s `Display` produces and what the UI round-trips). `None` — the
@@ -126,6 +162,12 @@ static DEVICE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub(crate) struct FrameRing<T> {
     q: Mutex<VecDeque<T>>,
     cap: usize,
+    /// Set by the first [`FrameRing::pop`]. Until then nothing is reading this ring and
+    /// its overflow is not a loss — the caller's microphone opens when a call is
+    /// *placed*, so a capture ring evicts continuously for the whole ring-out and
+    /// counting that as loss reported "the send clock is slipping" over discarded
+    /// pre-call audio. Roughly two seconds of it, on every outgoing call.
+    consuming: AtomicBool,
     /// Where this ring's traffic and its evictions are counted (see [`probe`]). An
     /// eviction here is audio nobody ever hears, and it used to be entirely silent.
     pushed: &'static probe::Counter,
@@ -141,6 +183,7 @@ impl<T> FrameRing<T> {
         Arc::new(Self {
             q: Mutex::new(VecDeque::with_capacity(cap)),
             cap,
+            consuming: AtomicBool::new(false),
             pushed,
             dropped,
         })
@@ -151,20 +194,45 @@ impl<T> FrameRing<T> {
     pub(crate) fn push(&self, frame: T) {
         if let Ok(mut q) = self.q.lock() {
             self.pushed.bump();
+            // A muted microphone's ring is not read (`probe::mic_muted`): what it evicts
+            // was never going to be sent.
+            let counts = self.consuming.load(Ordering::Relaxed)
+                && !(std::ptr::eq(self.dropped, &probe::CAP_DROP) && probe::mic_muted());
             while q.len() >= self.cap {
                 q.pop_front();
-                self.dropped.bump();
+                if counts {
+                    self.dropped.bump();
+                }
             }
             q.push_back(frame);
         }
     }
 
     fn pop(&self) -> Option<T> {
+        self.consuming.store(true, Ordering::Relaxed);
         self.q.lock().ok().and_then(|mut q| q.pop_front())
     }
 
     fn len(&self) -> usize {
         self.q.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Discard the oldest frames down to `keep`, returning how many went. Used to shed
+    /// audio that is stale rather than merely queued — pre-answer capture, and the front
+    /// of a late burst the jitter buffer has decided not to pay latency for.
+    ///
+    /// Deliberately **not** counted as a drop: this is a decision, not a loss, and
+    /// folding the two together made `play.drop` unreadable — a healthy trim and a ring
+    /// overflowing under a burst reported the same number.
+    fn trim_to(&self, keep: usize) -> usize {
+        let mut n = 0;
+        if let Ok(mut q) = self.q.lock() {
+            while q.len() > keep {
+                q.pop_front();
+                n += 1;
+            }
+        }
+        n
     }
 }
 
@@ -175,6 +243,10 @@ pub type AuxSink = Arc<FrameRing<[i16; SCREEN_AUDIO_SAMPLES]>>;
 pub struct ShellAudio {
     cap: Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
     play: Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
+    /// The playout side is rebuilding its cushion and the device is being fed silence.
+    /// Written by whichever half owns the [`Jitter`] (the cpal callback on the desktop,
+    /// the pump thread on Android); read by [`AudioIo::playout_queued`].
+    starving: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -201,46 +273,20 @@ impl AudioIo for ShellAudio {
     }
 
     fn playout_queued(&self) -> Option<usize> {
+        // While the jitter buffer is rebuilding its cushion the speaker is getting
+        // silence, whatever is nominally queued behind it — and silence in the middle of
+        // someone's sentence is exactly what the concealer exists to replace. Reporting
+        // the raw ring depth here is what let a gap be bridged by a single concealed
+        // frame and then 60 ms of digital nothing: the first conceal pushed the depth to
+        // one, and one is not zero, so the engine stopped.
+        if self.starving.load(Ordering::Relaxed) {
+            return Some(0);
+        }
         Some(self.play.len())
     }
-}
 
-/// Windows quantises waitable timeouts to the system timer resolution — 15.6 ms by
-/// default, so the engine's 20 ms tick actually fires every ~31 ms. At that cadence the
-/// mic produces frames half again as fast as they are consumed (constant overruns) and
-/// the far end is fed two thirds of a stream: exactly the "chunky" audio Windows callers
-/// were reported with. Media apps raise the resolution for their process; we hold 1 ms
-/// for the duration of every call and drop back afterwards.
-#[cfg(target_os = "windows")]
-mod timer_period {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(uPeriod: u32) -> u32;
-        fn timeEndPeriod(uPeriod: u32) -> u32;
-    }
-
-    /// Concurrent calls (1:1 plus a group leg) share one period; the last one out ends it.
-    static HOLDERS: AtomicUsize = AtomicUsize::new(0);
-
-    pub(super) fn begin() {
-        if HOLDERS.fetch_add(1, Ordering::SeqCst) == 0 {
-            unsafe { timeBeginPeriod(1) };
-        }
-    }
-
-    pub(super) fn end() {
-        // `fetch_update` and not a bare decrement: a stray extra drop must not underflow
-        // into a flood of unbalanced timeEndPeriod calls.
-        let _ = HOLDERS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            n.checked_sub(1).map(|next| {
-                if next == 0 {
-                    unsafe { timeEndPeriod(1) };
-                }
-                next
-            })
-        });
+    fn drop_stale_capture(&mut self) {
+        self.cap.trim_to(CAPTURE_CUSHION);
     }
 }
 
@@ -292,18 +338,27 @@ pub(crate) use build_for_format;
 /// not connect and sit silent. The caller runs this on a blocking task concurrently
 /// with the room join, so the wait costs nothing.
 pub fn start() -> Result<(ShellAudio, AuxSink), String> {
-    let cap = FrameRing::new(RING_FRAMES, &probe::CAP_PUSH, &probe::CAP_DROP);
-    let play = FrameRing::new(RING_FRAMES, &probe::PLAY_PUSH, &probe::PLAY_DROP);
-    let aux = FrameRing::new(RING_FRAMES, &probe::AUX_PUSH, &probe::AUX_DROP);
+    let cap = FrameRing::new(CAPTURE_RING_FRAMES, &probe::CAP_PUSH, &probe::CAP_DROP);
+    let play = FrameRing::new(PLAYOUT_RING_FRAMES, &probe::PLAY_PUSH, &probe::PLAY_DROP);
+    // Deeper than voice's: shared audio keeps its own depth (up to a second, by the
+    // listener's choice), and the ring has to hold that plus a burst landing on it.
+    let aux = FrameRing::new(
+        aux_share::AUX_RING_FRAMES,
+        &probe::AUX_PUSH,
+        &probe::AUX_DROP,
+    );
     let stop = Arc::new(AtomicBool::new(false));
+    // True until the playout side has built its first cushion, which it has not.
+    let starving = Arc::new(AtomicBool::new(true));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     begin_timer_period();
     let thread = {
         let (cap, play, aux, stop) = (cap.clone(), play.clone(), aux.clone(), stop.clone());
+        let starving = starving.clone();
         std::thread::Builder::new()
             .name("sona-call-audio".into())
-            .spawn(move || audio_thread(cap, play, aux, stop, ready_tx))
+            .spawn(move || audio_thread(cap, play, aux, starving, stop, ready_tx))
     };
     if let Err(e) = thread {
         end_timer_period();
@@ -323,7 +378,15 @@ pub fn start() -> Result<(ShellAudio, AuxSink), String> {
         }
     }
 
-    Ok((ShellAudio { cap, play, stop }, aux))
+    Ok((
+        ShellAudio {
+            cap,
+            play,
+            starving,
+            stop,
+        },
+        aux,
+    ))
 }
 
 /// Hosts to try for the call, best first.
@@ -357,6 +420,7 @@ fn audio_thread(
     cap: Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
     play: Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
     aux: Arc<FrameRing<[i16; SCREEN_AUDIO_SAMPLES]>>,
+    starving: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
@@ -364,11 +428,14 @@ fn audio_thread(
     // in place whenever the user pins a different microphone or output.
     let mut epoch = DEVICE_EPOCH.load(Ordering::SeqCst);
     let mut last_health = std::time::Instant::now();
+    // Mirrored before the baseline, not just before each report: a baseline taken from
+    // the previous call's last mirror is a baseline from the wrong call.
+    probe::mirror_engine();
     let mut health_base = probe::snapshot();
     // Has a single decoded frame ever arrived this session? Until it has, the peer simply
     // is not in the room yet and silence from them is not a fault.
     let mut heard_peer = false;
-    let mut streams = match open_streams(&cap, &play, &aux, &stop) {
+    let mut streams = match open_streams(&cap, &play, &aux, &starving, &stop) {
         Ok(s) => {
             let _ = ready.send(Ok(()));
             Some(s)
@@ -378,20 +445,31 @@ fn audio_thread(
             return;
         }
     };
+    // A direction that stops calling back without an error is reopened (see `liveness`).
+    let mut alive = liveness::Liveness::new(std::time::Instant::now(), liveness::counts());
     while !stop.load(Ordering::Relaxed) {
         let now = DEVICE_EPOCH.load(Ordering::SeqCst);
         if now != epoch {
             epoch = now;
-            // Release the old devices FIRST: many backends refuse to open a device
-            // that is still held, and "pin the device I am already on" must not fail.
-            drop(streams.take());
-            match open_streams(&cap, &play, &aux, &stop) {
-                Ok(s) => streams = Some(s),
-                // Nothing to fall back to that hasn't already been tried (the last
-                // attempt inside open_streams ignores the pin) — stay silent and retry
-                // on the next change rather than kill a live call.
-                Err(e) => crate::diag!("[call] audio device switch failed: {e}"),
+            // Nothing to fall back to that hasn't already been tried (the last attempt
+            // inside open_streams ignores the pin) — stay silent rather than kill a live
+            // call; the next change, or the watch below, tries again.
+            if let Err(e) = liveness::reopen(&mut streams, &cap, &play, &aux, &starving, &stop) {
+                crate::diag!("[call] audio device switch failed: {e}");
             }
+            alive.restart(std::time::Instant::now(), liveness::counts());
+        }
+        // Only where the fault it answers was seen (the ALSA plugin of Linux desktops).
+        let stall = cfg!(target_os = "linux")
+            .then(|| alive.check(std::time::Instant::now(), liveness::counts()))
+            .flatten();
+        if let Some(stall) = stall {
+            crate::diag!("[call] {stall}");
+            alive.reopening(std::time::Instant::now());
+            if let Err(e) = liveness::reopen(&mut streams, &cap, &play, &aux, &starving, &stop) {
+                crate::diag!("[call] reopening the sound devices failed: {e}");
+            }
+            alive.restart(std::time::Instant::now(), liveness::counts());
         }
         if last_health.elapsed() >= std::time::Duration::from_secs(5) {
             last_health = std::time::Instant::now();
@@ -400,9 +478,43 @@ fn audio_thread(
             if let Some(line) = probe::voice_health_since(&health_base, &mut heard_peer) {
                 crate::diag!("[call] {line}");
             }
+            // The full picture, printed whether or not anything looks wrong. The two
+            // reports above can *both* stay silent through a call that is chopping
+            // steadily — one only speaks when a direction is dead, the other only names
+            // what was lost — which is exactly what happened on 2026-08-02 and cost a
+            // round of testing.
+            probe::mirror_engine();
+            crate::diag!("[call] {}", probe::voice_report_since(&health_base));
+            // And the peer's shared audio, when there is any: what arrived, what was
+            // concealed, whether its buffer ran dry.
+            if let Some(line) = probe::share_report_since(&health_base) {
+                crate::diag!("[call] {line}");
+            }
+            // The transport's own account, when it keeps one. On QUIC this is what
+            // separates "the wire dropped our audio" from "the transport never sent it" —
+            // a datagram send that returned Ok has been queued, not transmitted.
+            if let Some(line) = client_core::call::take_transport_stats() {
+                crate::diag!("[call] {line}");
+            }
+            // Whether the microphone's echo canceller has found an echo and what it is
+            // doing about it. Locally a working canceller and an idle one sound the same.
+            if let Some(line) = echo::report() {
+                crate::diag!("[call] {line}");
+            }
+            // And what our own video is doing on the way out — the rung the link was
+            // judged to carry, whether anything is queued, how many frames were held
+            // back. A share that "lags" is this machine's uplink, the far machine, or
+            // the display path, and this is the line that says which.
+            for line in client_core::media::take_video_stats() {
+                crate::diag!("[call] {line}");
+            }
             health_base = probe::snapshot();
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // What the call's end itself said (how its media legs closed), not left for the next.
+    for line in client_core::media::take_video_stats() {
+        crate::diag!("[call] {line}");
     }
     drop(streams);
 }
@@ -420,8 +532,10 @@ fn open_streams(
     cap: &Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
     play: &Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
     aux: &Arc<FrameRing<[i16; SCREEN_AUDIO_SAMPLES]>>,
+    starving: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, cpal::Stream), String> {
+    crate::crumb!("call-audio: opening devices");
     let mut errors = Vec::<String>::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -433,7 +547,7 @@ fn open_streams(
         }
         let pinned = attempt < 2;
         for host in call_hosts() {
-            match build_duplex(&host, pinned, cap, play, aux) {
+            match build_duplex(&host, pinned, cap, play, aux, starving) {
                 Ok(streams) => return Ok(streams),
                 Err(e) => errors.push(format!("{}: {e}", host.id().name())),
             }
@@ -483,6 +597,7 @@ fn build_duplex(
     cap: &Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
     play: &Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
     aux: &Arc<FrameRing<[i16; SCREEN_AUDIO_SAMPLES]>>,
+    starving: &Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, cpal::Stream), String> {
     // ── Capture: device format → mono f32 → 48 kHz → RNNoise (when enabled) → i16
     //    frames → engine.
@@ -509,6 +624,12 @@ fn build_duplex(
         let mut dn_in = Vec::<f32>::new();
         let mut dn_out = [0f32; DenoiseState::FRAME_SIZE];
         let mut pending = Vec::<i16>::new();
+        // Echo cancellation, ahead of noise suppression (the order every voice stack
+        // uses: the canceller wants the microphone as the room delivered it). Same
+        // 10 ms blocks as RNNoise, so it adds no framing of its own. See [`echo`].
+        let mut canceller = echo::MicEcho::new();
+        let reference = crate::aec::reference();
+        let mut ec_in = Vec::<f32>::new();
         device
             .build_input_stream(
                 cfg,
@@ -520,7 +641,14 @@ fn build_duplex(
                         mono.push(sum / in_ch as f32);
                     }
                     rs.process(&mono, in_rate, SAMPLE_RATE, &mut at48);
-                    dn_in.extend(at48.iter().map(|s| s.clamp(-1.0, 1.0) * 32767.0));
+                    ec_in.extend(at48.iter().map(|s| s.clamp(-1.0, 1.0)));
+                    while ec_in.len() >= echo::BLOCK {
+                        let mut block = [0f32; echo::BLOCK];
+                        block.copy_from_slice(&ec_in[..echo::BLOCK]);
+                        ec_in.drain(..echo::BLOCK);
+                        canceller.process(&mut block, reference);
+                        dn_in.extend(block.iter().map(|s| s.clamp(-1.0, 1.0) * 32767.0));
+                    }
                     while dn_in.len() >= DenoiseState::FRAME_SIZE {
                         if NOISE_SUPPRESSION.load(Ordering::Relaxed) {
                             denoise.process_frame(&mut dn_out, &dn_in[..DenoiseState::FRAME_SIZE]);
@@ -552,6 +680,7 @@ fn build_duplex(
         out_rate: u32,
         play: Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
         aux: Arc<FrameRing<[i16; SCREEN_AUDIO_SAMPLES]>>,
+        starving: Arc<AtomicBool>,
     ) -> Result<cpal::Stream, String>
     where
         T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -560,12 +689,14 @@ fn build_duplex(
         let mut frame48 = Vec::<f32>::new();
         let mut updev = Vec::<f32>::new();
         let mut rs = Resampler::new();
-        // False until the ring has built its cushion again (see PLAYOUT_PREFILL).
-        let mut armed = false;
+        // How deep to hold each queue, and whether it is deep enough to play from yet:
+        // voice by [`Jitter`], shared audio by its own buffer, stepped together.
+        let mut mix = Mixdown::new();
         // Echo reference (see `crate::aec`): this stream owns the published timeline
-        // until a newer playout stream claims it.
+        // until a newer one claims it, and wipes it when its callback is dropped.
         let reference = crate::aec::reference();
-        let token = reference.claim();
+        let claim = crate::aec::Claim::take();
+        let token = claim.token();
         // 48 kHz-domain samples the device has pulled but the mixer had nothing for.
         // Underruns and the pre-fill cushion are played as silence; the reference has
         // to contain those stretches or it drifts against the capture by their length.
@@ -574,30 +705,29 @@ fn build_duplex(
             .build_output_stream(
                 cfg,
                 move |data: &mut [T], _| {
+                    let _held = &claim;
                     let needed = data.len() / out_ch;
+                    let asked = needed as f64 * SAMPLE_RATE as f64 / out_rate as f64;
                     probe::PLAYOUT_CB.bump();
-                    probe::PLAYOUT_DEMAND
-                        .add((needed as f64 * SAMPLE_RATE as f64 / out_rate as f64) as u64);
-                    owed += needed as f64 * SAMPLE_RATE as f64 / out_rate as f64;
-                    if !armed {
-                        armed = play.len() >= PLAYOUT_PREFILL || aux.len() >= PLAYOUT_PREFILL;
-                    }
-                    while armed && queue.len() < needed {
+                    probe::PLAYOUT_DEMAND.add(asked as u64);
+                    owed += asked;
+                    // The card names its own period, and each cushion has to cover it
+                    // or it is drained on every callback. Recomputed each time rather
+                    // than once: cpal does not promise a constant buffer size, and
+                    // this is three integer ops.
+                    let period = ((needed as u64 * SAMPLE_RATE as u64 / out_rate as u64)
+                        .div_ceil(SAMPLES_PER_FRAME as u64))
+                        as usize;
+                    mix.begin(&play, &aux, asked as u64, period, &starving);
+                    while queue.len() < needed {
                         // One 20 ms step: voice and/or screen audio, summed at 48 kHz
                         // (stereo aux downmixed — the voice path is mono end-to-end).
-                        let voice = play.pop();
-                        let aux_frame = aux.pop();
-                        if voice.is_none() && aux_frame.is_none() {
-                            probe::PLAYOUT_UNDERRUN.bump();
-                            armed = false; // underrun → pad with silence, re-cushion
+                        // Nothing from either queue: pad the rest of this callback
+                        // with silence.
+                        let Some(step) = mix.step(&play, &aux, &starving, true) else {
                             break;
-                        }
-                        if voice.is_some() {
-                            probe::PLAY_POP.bump();
-                        }
-                        if aux_frame.is_some() {
-                            probe::AUX_POP.bump();
-                        }
+                        };
+                        let (voice, aux_frame) = (step.voice, step.aux);
                         frame48.clear();
                         // The listener's volume for the shared audio, applied to the aux
                         // contribution only — the peer's voice is a separate control and
@@ -689,6 +819,7 @@ fn build_duplex(
             .id()
             .map(|i| i.id().to_string())
             .unwrap_or_else(|_| "<unnamed>".into());
+        devices::note_playout(&name);
         crate::diag!(
             "[media] call playout device: {name} @ {} Hz, {} ch",
             out_cfg.sample_rate(),
@@ -696,14 +827,18 @@ fn build_duplex(
         );
     }
 
-    let framed = |cfg: &cpal::SupportedStreamConfig| host_config((*cfg).into(), host.id());
+    // Each device framed by the host it belongs to: a pinned one is not necessarily
+    // this attempt's (see `devices::device_config`).
+    let framed = |d: &cpal::Device, cfg: &cpal::SupportedStreamConfig| {
+        devices::device_config((*cfg).into(), d.id().ok().map(|i| i.host()), host.id())
+    };
 
     let in_stream = build_for_format!(
         in_cfg.sample_format(),
         build_capture,
         (
             &input,
-            framed(&in_cfg),
+            framed(&input, &in_cfg),
             in_cfg.channels() as usize,
             in_cfg.sample_rate(),
             cap.clone(),
@@ -714,181 +849,25 @@ fn build_duplex(
         build_playout,
         (
             &output,
-            framed(&out_cfg),
+            framed(&output, &out_cfg),
             out_cfg.channels() as usize,
             out_cfg.sample_rate(),
             play.clone(),
             aux.clone(),
+            starving.clone(),
         )
     )?;
 
+    crate::crumb!("call-audio: starting streams");
     in_stream
         .play()
         .map_err(|e| format!("capture start: {e}"))?;
     out_stream
         .play()
         .map_err(|e| format!("playout start: {e}"))?;
+    crate::crash::census(); // which audio add-ons the devices brought in
     Ok((in_stream, out_stream))
 }
 
-/// Serial number of the newest Android voice-audio session. Consecutive sessions
-/// overlap: a reconnect (or an instant re-dial) starts the new session's thread while
-/// the old one is still winding down, and the old thread's bridge `stop` calls would
-/// otherwise land AFTER the new thread's `start` calls — tearing down the freshly
-/// started mic/AudioTrack and leaving the whole call one-way silent. Each thread takes
-/// a ticket on start and only issues the stop calls if it is still the newest.
-#[cfg(target_os = "android")]
-static VOICE_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Android: both directions live in the Kotlin bridge (see the module docs — cpal's
-/// AAudio streams are wrong for telephony in both directions). This thread pumps the
-/// echo-cancelled voice mic into the engine and the engine's playout (voice + peer
-/// screen audio, mixed) into the VOICE_COMMUNICATION AudioTrack. 5 ms poll on a 20 ms
-/// frame cadence keeps added latency negligible.
-#[cfg(target_os = "android")]
-fn audio_thread(
-    cap: Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
-    play: Arc<FrameRing<[i16; SAMPLES_PER_FRAME]>>,
-    aux: Arc<FrameRing<[i16; SCREEN_AUDIO_SAMPLES]>>,
-    stop: Arc<AtomicBool>,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
-) {
-    let session = VOICE_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
-    let mut last_health = std::time::Instant::now();
-    let mut health_base = probe::snapshot();
-    // Has a single decoded frame ever arrived this session? Until it has, the peer simply
-    // is not in the room yet and silence from them is not a fault.
-    let mut heard_peer = false;
-    crate::android_media::set_voice_capture(true);
-    crate::android_media::set_voice_playout(true);
-    // The bridge's start calls are best-effort "ensure alive" (the watchdog below
-    // re-kicks them); there is no build step that can fail the call outright.
-    let _ = ready.send(Ok(()));
-    let mut frame = [0i16; SAMPLES_PER_FRAME];
-    let mut mixed = [0i16; SAMPLES_PER_FRAME];
-    // Watchdog: a healthy mic delivers a frame every 20 ms regardless of mute (mute is
-    // engine-side). Going quiet means the record died (route change, HAL restart) or
-    // never started (permission granted mid-prompt) — re-kick the bridge, whose
-    // start calls are "ensure alive": no-ops on a healthy pipeline, rebuilds otherwise.
-    let mut last_frame = std::time::Instant::now();
-    let mut last_kick = std::time::Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        while crate::android_media::read_voice_frame(&mut frame) {
-            last_frame = std::time::Instant::now();
-            cap.push(frame);
-        }
-        if last_frame.elapsed().as_secs() >= 2 && last_kick.elapsed().as_secs() >= 2 {
-            last_kick = std::time::Instant::now();
-            crate::android_media::set_voice_capture(true);
-            crate::android_media::set_voice_playout(true);
-        }
-        // One 20 ms step per queued frame: voice and/or peer screen audio, summed
-        // exactly like the desktop playout callback (stereo aux downmixed — the voice
-        // path is mono end-to-end). Everything is 48 kHz here; no resampling.
-        loop {
-            let voice = play.pop();
-            let aux_frame = aux.pop();
-            if voice.is_none() && aux_frame.is_none() {
-                break; // caught up — the AudioTrack pads silence on underrun
-            }
-            for (i, out) in mixed.iter_mut().enumerate() {
-                let v = voice.map_or(0.0, |f| f[i] as f32);
-                let a = aux_frame.map_or(0.0, |f| (f[2 * i] as f32 + f[2 * i + 1] as f32) / 2.0);
-                *out = (v + a).clamp(-32768.0, 32767.0) as i16;
-            }
-            crate::android_media::push_playout_frame(&mixed);
-        }
-        if last_health.elapsed() >= std::time::Duration::from_secs(5) {
-            last_health = std::time::Instant::now();
-            // Same report as the desktop path, and the same counters: the Kotlin bridge
-            // pushes into these very rings, so a dead microphone or a silent playout is
-            // visible here too. Quiet while both directions are moving.
-            if let Some(line) = probe::voice_health_since(&health_base, &mut heard_peer) {
-                crate::diag!("[call] {line}");
-            }
-            health_base = probe::snapshot();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    // A newer session is already running its own mic/playout — leaving them alive is
-    // the point (see VOICE_SESSION); stopping here would kill the successor's audio.
-    if VOICE_SESSION.load(Ordering::SeqCst) == session {
-        crate::android_media::set_voice_playout(false);
-        crate::android_media::set_voice_capture(false);
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The regression guard for the two-day screen-share echo bug.
-    ///
-    /// `BufferSize::Default` on the PulseAudio host means "server, you decide", and the
-    /// server decides in seconds — 2.012 s, measured. Anything that searches for an echo,
-    /// or simply expects a call to be answerable in real time, is dead at that latency.
-    /// If this test ever fails because the line was tidied away, read
-    /// [`host_config`] before changing it back.
-    #[cfg(not(target_os = "android"))]
-    #[test]
-    fn the_pulse_host_is_never_left_to_pick_its_own_buffer_size() {
-        let base = cpal::StreamConfig {
-            channels: 2,
-            sample_rate: SAMPLE_RATE,
-            buffer_size: cpal::BufferSize::Default,
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let pulse = host_config(base.clone(), cpal::HostId::PulseAudio);
-            assert_eq!(
-                pulse.buffer_size,
-                cpal::BufferSize::Fixed(SAMPLES_PER_FRAME as u32),
-                "the Pulse host was left to choose its own buffer size, which is how the \
-                 screen-share echo ended up 2.012 s away from a 512 ms search"
-            );
-            // The low-latency host is deliberately untouched.
-            let alsa = host_config(base.clone(), cpal::HostId::Alsa);
-            assert_eq!(alsa.buffer_size, cpal::BufferSize::Default);
-        }
-        // Rate and channel count must survive either way.
-        let out = host_config(base, cpal::default_host().id());
-        assert_eq!((out.channels, out.sample_rate), (2, SAMPLE_RATE));
-    }
-
-    #[test]
-    fn ring_drops_the_oldest_frame_not_the_newest() {
-        let ring = FrameRing::<u8>::new(3, &probe::CAP_PUSH, &probe::CAP_DROP);
-        for i in 0..5u8 {
-            ring.push(i);
-        }
-        assert_eq!(ring.len(), 3);
-        // 0 and 1 were evicted; the freshest audio survives.
-        assert_eq!(ring.pop(), Some(2));
-        assert_eq!(ring.pop(), Some(3));
-        assert_eq!(ring.pop(), Some(4));
-        assert_eq!(ring.pop(), None);
-    }
-
-    /// Real devices, real streams: `cargo test -- --ignored duplex_smoke` on a machine
-    /// with a microphone. Ignored by default (CI runners have no audio hardware), but
-    /// it is the check that would have caught the silent Linux call — the failure was a
-    /// device sample format (`I32`, what the PulseAudio host reports on PipeWire) that
-    /// no stream was ever built for, so capture never produced a single frame.
-    #[test]
-    #[ignore]
-    fn duplex_smoke() {
-        let (mut audio, _aux) = start().expect("audio devices");
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        let mut frame = [0i16; SAMPLES_PER_FRAME];
-        let mut got = 0;
-        for _ in 0..RING_FRAMES {
-            if audio.read_frame(&mut frame) {
-                got += 1;
-            }
-        }
-        assert!(got > 0, "no capture frames in 600 ms");
-        // Playout accepts frames and reports its depth (drives concealment).
-        audio.write_frame(&frame);
-        assert!(audio.playout_queued().is_some());
-    }
-}
+mod tests;

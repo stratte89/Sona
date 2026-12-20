@@ -32,7 +32,12 @@ pub(crate) struct ConvView {
     /// 1:1: the username. Group: the group name.
     pub(crate) username: String,
     pub(crate) last_body: String,
+    /// The last message's time to print ([`StoredMessage::shown_at`]).
     pub(crate) last_ts: u64,
+    /// When the last message reached this device, on its own clock: what the list is
+    /// sorted by, so a contact whose clock is off still rises when they write.
+    #[serde(skip)]
+    pub(crate) last_arrived: u64,
     pub(crate) last_outgoing: bool,
     pub(crate) verified: bool,
     pub(crate) timer_secs: Option<u64>,
@@ -67,6 +72,8 @@ pub(crate) struct MsgView {
     pub(crate) msg_id: String,
     pub(crate) direction: &'static str,
     pub(crate) body: String,
+    /// The time to print ([`StoredMessage::shown_at`]): the sender's, never later than
+    /// it arrived. Not the thread's order — that is the order of `messages`.
     pub(crate) sent_at: u64,
     /// Unix time this message disappears (drives the per-message countdown badge).
     /// `None` = the conversation's timer was off when it was sent.
@@ -162,7 +169,7 @@ impl From<&StoredMessage> for MsgView {
                 Direction::Incoming => "incoming",
             },
             body: m.body.clone(),
-            sent_at: m.sent_at,
+            sent_at: m.shown_at(),
             delete_at: m.delete_at,
             attachment: m.attachment.is_some(),
             voice: m.attachment.as_ref().is_some_and(|a| a.voice),
@@ -237,6 +244,7 @@ pub(crate) struct ThreadView {
 pub(crate) struct GroupMsgView {
     pub(crate) msg_id: String,
     pub(crate) body: String,
+    /// The time to print, as in [`MsgView::sent_at`].
     pub(crate) sent_at: u64,
     /// Unix time this message disappears (per-message countdown badge). `None` = the
     /// group's timer was off when it was sent.
@@ -289,6 +297,8 @@ pub(crate) struct GroupThreadView {
     pub(crate) more: bool,
     /// Every pinned message, oldest first, regardless of the window.
     pub(crate) pinned: Vec<GroupMsgView>,
+    /// A call of this group runs without us, as far as we know: the call button joins it.
+    pub(crate) call_running: bool,
 }
 
 /// Start index of a thread window: the newest `limit` messages, extended backwards so

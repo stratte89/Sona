@@ -11,49 +11,6 @@ use crate::*;
 /// from our next pre-key message. Records a system chip so the repair is visible in the
 /// transcript. Returns how many device sessions were dropped (0 is equally fine: nothing
 /// was established in the first place).
-/// Automatic half of the session repair, run before every 1:1 send.
-///
-/// If our recent sends to `peer` were never acknowledged we are almost certainly
-/// encrypting into a session they can no longer open — invisible to us, and it never
-/// recovers on its own (`ensure_device_session` reuses whatever already exists). Dropping
-/// ours makes the message we are about to send a fresh handshake, which they bootstrap
-/// automatically, so a broken conversation heals on the next thing the user types.
-///
-/// The decision is made entirely from LOCAL state and is rate-limited
-/// ([`History::session_looks_dead`]), so nothing remote — a peer, or the relay — can
-/// provoke a reset. That is deliberate: the obvious alternative (the receiver asking peers
-/// to reset when it sees undecryptable traffic) is exploitable, because anyone can post
-/// junk ciphertext into a mailbox and the resulting burst of requests would enumerate that
-/// user's contacts. A false positive here costs exactly one extra handshake and loses
-/// nothing — the peer keeps their existing sessions alongside the new one.
-///
-/// Best-effort: a failure must never block the send.
-pub(crate) async fn auto_reset_if_dead(
-    s: &mut Session,
-    client: &Arc<Client>,
-    username: &str,
-    peer: &str,
-) {
-    if !s.history.session_looks_dead(peer, now_secs()) {
-        return;
-    }
-    let Some(account) = s.account.as_mut() else {
-        return;
-    };
-    match client
-        .reset_sessions_with(account, &mut s.history, username, peer)
-        .await
-    {
-        Ok(_) => {
-            s.history.mark_session_reset(peer, now_secs());
-            s.history
-                .record_system(peer, "Secure session reset automatically", now_secs());
-            let _ = s.persist();
-        }
-        Err(e) => crate::diag!("client: auto session reset failed: {e}"),
-    }
-}
-
 #[tauri::command]
 pub async fn reset_secure_session(
     state: tauri::State<'_, AppState>,
@@ -659,14 +616,26 @@ fn wipe_local_account(s: &mut Session) {
     for ring_handle in eng().system_calls() {
         eng().end_system_call(&ring_handle, telecom::cause::LOCAL);
     }
-    s.call = None;
+    // Dropping a call's state does not stop its media session — it would go on playing the
+    // peer and sending to them for an account that no longer exists. Stopped as a hang-up
+    // stops it.
+    if let Some(call) = s.call.take() {
+        let _ = call.stop.send(true);
+    }
     s.incoming = None;
     s.claiming = None;
+    s.answering = None;
     s.reconnect = None;
+    s.resuming = None;
     s.call_bindings.clear();
-    s.group_call = None;
+    if let Some(gc) = s.group_call.take() {
+        crate::call::group_end::log_group_end(&gc, "the account was wiped from this device");
+        let _ = gc.stop.send(true);
+    }
     s.group_incoming = None;
     s.group_claiming = None;
+    s.group_starting = None;
+    crate::call::group_seen::clear(s);
     s.pending_link = None;
     s.last_presence_ok = None;
 }

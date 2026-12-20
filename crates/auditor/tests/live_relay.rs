@@ -7,7 +7,6 @@ use auditor::{observe_once, AlarmKind, Outcome, Witness};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use ed25519_dalek::{Signer, SigningKey};
 use kt_log::{KtEntry, KtLog};
-use rand::rngs::OsRng;
 use server::{app, AppState, Config};
 
 fn b64e(bytes: &[u8]) -> String {
@@ -15,7 +14,7 @@ fn b64e(bytes: &[u8]) -> String {
 }
 
 fn claim(name: &str) -> KtEntry {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::from_bytes(&rand::random());
     let vk = b64e(sk.verifying_key().as_bytes());
     KtEntry::new_claim(name.into(), "id".into(), vk, 1, |p| {
         b64e(&sk.sign(p).to_bytes())

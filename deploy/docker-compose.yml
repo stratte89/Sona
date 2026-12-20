@@ -59,13 +59,19 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
-    depends_on: [relay]
+    depends_on: [relay, caddy]
     mem_limit: 256m
     pids_limit: 256
     cpus: 1.0
     entrypoint: ["/usr/local/bin/sona-auditor"]
     environment:
-      SONA_RELAY_URL: http://relay:5002
+      # Through Caddy, at the public URL — not http://relay:5002: with PROD=1 the relay
+      # refuses key-log reads that carry no X-Real-IP (403), and only the proxy sets it.
+      SONA_RELAY_URL: https://${DOMAIN:?set DOMAIN to your relay hostname}
+      # A private relay (ACCESS_MODE=token/stealth in sona.env) answers the auditor
+      # 401/404 without the token. The auditor does not read sona.env (it must not see
+      # the relay's keys): export SONA_ACCESS_TOKEN where you run `docker compose`.
+      SONA_ACCESS_TOKEN: ${SONA_ACCESS_TOKEN:-}
       AUDITOR_STATE: /var/lib/sona/sona-auditor.json
       AUDITOR_INTERVAL_SECS: "300"
     volumes:

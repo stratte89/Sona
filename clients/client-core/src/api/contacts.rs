@@ -97,38 +97,79 @@ impl Client {
         username: &str,
         known_key: Option<&str>,
     ) -> Result<ContactOutcome> {
+        let my_key = account.ratchet_ref().identity_key();
+        let has_session = known_key.is_some_and(|k| account.ratchet_ref().has_session(k));
+        let check = self
+            .check_contact(&my_key, username, known_key, has_session)
+            .await?;
+        self.finish_contact_check(account, check)
+    }
+
+    /// The network half of [`add_contact_checked`](Self::add_contact_checked), needing no
+    /// account: our identity key, the key pinned for `username` (if any) and whether a
+    /// session with it is live are read first, so a shell can do this without holding the
+    /// lock that guards its account, then take it back for
+    /// [`finish_contact_check`](Self::finish_contact_check).
+    pub async fn check_contact(
+        &self,
+        my_identity_key: &str,
+        username: &str,
+        known_key: Option<&str>,
+        has_session: bool,
+    ) -> Result<ContactCheck> {
         // First check the KT log alone — the proof endpoint is enough to detect a key
         // change and to confirm an unchanged binding. Fetching the *bundle* consumes one
         // of the contact's one-time keys, so we only do that when we actually need to
         // establish a session (first contact, or a session that went missing).
         let hash = IdentityHash::from_identifier(username).as_str().to_string();
         let logged = self.fetch_verified_entry(&hash).await?;
-        match known_key {
-            Some(k) if k != logged.identity_key => Ok(ContactOutcome::KeyChanged {
+        Ok(match known_key {
+            Some(k) if k != logged.identity_key => ContactCheck::Done(ContactOutcome::KeyChanged {
                 username: username.to_string(),
                 previous_identity_key: k.to_string(),
                 new_identity_key: logged.identity_key.clone(),
-                new_safety_number: safety_number(
-                    &account.ratchet_ref().identity_key(),
-                    &logged.identity_key,
-                ),
+                new_safety_number: safety_number(my_identity_key, &logged.identity_key),
             }),
-            Some(k) if account.ratchet_ref().has_session(k) => {
-                // Known key, live session: nothing to fetch, no one-time key to burn.
-                Ok(ContactOutcome::Unchanged(Contact {
-                    username: username.to_string(),
-                    identity_hash: hash,
-                    identity_key: k.to_string(),
-                    safety_number: safety_number(&account.ratchet_ref().identity_key(), k),
-                }))
-            }
-            Some(_) => {
-                let d = self.discover(account, username).await?;
-                Ok(ContactOutcome::Unchanged(self.start_session(account, &d)?))
-            }
-            None => {
-                let d = self.discover(account, username).await?;
-                Ok(ContactOutcome::New(self.start_session(account, &d)?))
+            // Known key, live session: nothing to fetch, no one-time key to burn.
+            Some(k) if has_session => ContactCheck::Done(ContactOutcome::Unchanged(Contact {
+                username: username.to_string(),
+                identity_hash: hash,
+                identity_key: k.to_string(),
+                safety_number: safety_number(my_identity_key, k),
+            })),
+            known => ContactCheck::Start {
+                discovered: self.discover_as(my_identity_key, username).await?,
+                first: known.is_none(),
+            },
+        })
+    }
+
+    /// The account half of [`add_contact_checked`](Self::add_contact_checked): start the
+    /// session a [`ContactCheck`] found missing. A session with that key that came up in
+    /// the meantime (the contact's first message arrived) is kept, not replaced.
+    pub fn finish_contact_check(
+        &self,
+        account: &mut Account,
+        check: ContactCheck,
+    ) -> Result<ContactOutcome> {
+        match check {
+            ContactCheck::Done(outcome) => Ok(outcome),
+            ContactCheck::Start { discovered, first } => {
+                let contact = if account.ratchet_ref().has_session(&discovered.identity_key) {
+                    Contact {
+                        username: discovered.username,
+                        identity_hash: discovered.identity_hash,
+                        identity_key: discovered.identity_key,
+                        safety_number: discovered.safety_number,
+                    }
+                } else {
+                    self.start_session(account, &discovered)?
+                };
+                Ok(if first {
+                    ContactOutcome::New(contact)
+                } else {
+                    ContactOutcome::Unchanged(contact)
+                })
             }
         }
     }

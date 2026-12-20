@@ -6,12 +6,19 @@ use crate::*;
 /// the caller's job (`set_delivery_mode`): register-before-stop / start-before-
 /// unregister — never a gap with neither transport live.
 pub(crate) async fn do_push_registration(inner: &Arc<Mutex<Session>>) {
-    let mut s = inner.lock().await;
-    let mode = s.prefs.delivery_mode.clone();
-    let Some(client) = s.client.clone() else {
-        return;
-    };
-    let (mailbox, unlocked) = {
+    // One at a time: with the session lock released across the relay round trips, two runs
+    // (an unlock and a token arriving) could land in either order and leave the relay
+    // holding the older endpoint while the prefs name the newer.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    // What to do, decided under the session lock; done with it released — the relay round
+    // trips are not bounded by anything the user waits on (it was held across them, and an
+    // unlock with no network held every command until they gave up).
+    let (client, mailbox, plan) = {
+        let s = inner.lock().await;
+        let Some(client) = s.client.clone() else {
+            return;
+        };
         let Some(account) = s.account.as_ref() else {
             return; // registration is challenge-signed; retried on next unlock
         };
@@ -23,65 +30,87 @@ pub(crate) async fn do_push_registration(inner: &Arc<Mutex<Session>>) {
                 Err(_) => return,
             }
         };
-        (mailbox, true)
-    };
-    let _ = unlocked;
-    if mode == "c" {
-        // Connection-only: drop any registered endpoint (start-before-unregister — the
-        // FGS was already started by the caller).
-        if s.prefs.push_endpoint.is_some() {
-            let ok = {
-                let account = s.account.as_ref().expect("checked above");
-                client.unregister_push_as(account, &mailbox).await.is_ok()
-            };
-            if ok {
-                s.prefs.push_endpoint = None;
-                let _ = s.save_prefs();
+        let plan = if s.prefs.delivery_mode == "c" {
+            // Connection-only: drop any registered endpoint (start-before-unregister — the
+            // FGS was already started by the caller).
+            if s.prefs.push_endpoint.is_none() {
+                return;
             }
-        }
-        return;
-    }
-    // cp / p need a wake transport. UnifiedPush (user-chosen distributor, §6.7) wins
-    // over the system FCM token whenever both exist — the user explicitly picked a
-    // Google-free broker; FCM stays as the silent fallback on stock devices with no
-    // distributor installed. With neither, kick an async token fetch (it lands via
-    // `nativeSetPushToken`, which re-runs this function; a distributor endpoint lands
-    // via `nativeSetUpEndpoint`, same effect) and drop any stale relay registration —
-    // a wake POSTed at a dead endpoint is silent loss dressed up as coverage.
-    let endpoint = match eng()
-        .up_endpoint()
-        .or_else(|| eng().push_token().map(|t| format!("fcm:{t}")))
-    {
-        Some(e) => e,
-        None => {
-            if s.prefs.push_endpoint.is_some() {
-                let ok = {
-                    let account = s.account.as_ref().expect("checked above");
-                    client.unregister_push_as(account, &mailbox).await.is_ok()
-                };
-                if ok {
-                    s.prefs.push_endpoint = None;
-                    let _ = s.save_prefs();
+            PushPlan::Unregister { then_ask: false }
+        } else {
+            // cp / p need a wake transport. UnifiedPush (user-chosen distributor, §6.7)
+            // wins over the system FCM token whenever both exist — the user explicitly
+            // picked a Google-free broker; FCM stays as the silent fallback on stock
+            // devices with no distributor installed. With neither, kick an async token
+            // fetch (it lands via `nativeSetPushToken`, which re-runs this function; a
+            // distributor endpoint lands via `nativeSetUpEndpoint`, same effect) and drop
+            // any stale relay registration — a wake POSTed at a dead endpoint is silent
+            // loss dressed up as coverage.
+            match eng()
+                .up_endpoint()
+                .or_else(|| eng().push_token().map(|t| format!("fcm:{t}")))
+            {
+                Some(endpoint) => {
+                    if s.prefs.push_endpoint.as_deref() == Some(endpoint.as_str()) {
+                        return; // already registered with this exact endpoint
+                    }
+                    PushPlan::Register(endpoint)
+                }
+                None if s.prefs.push_endpoint.is_some() => PushPlan::Unregister { then_ask: true },
+                None => {
+                    notifier::request_push_token();
+                    return;
                 }
             }
-            notifier::request_push_token();
-            return;
-        }
+        };
+        (client, mailbox, plan)
     };
-    if s.prefs.push_endpoint.as_deref() == Some(endpoint.as_str()) {
-        return; // already registered with this exact endpoint
-    }
-    let ok = {
-        let account = s.account.as_ref().expect("checked above");
-        client
-            .register_push_as(account, &mailbox, &endpoint)
-            .await
-            .is_ok()
+    let endpoint = match &plan {
+        PushPlan::Register(endpoint) => Some(endpoint.as_str()),
+        PushPlan::Unregister { .. } => None,
     };
-    if ok {
-        s.prefs.push_endpoint = Some(endpoint);
+    if signed_push(inner, &client, &mailbox, endpoint).await {
+        let mut s = inner.lock().await;
+        s.prefs.push_endpoint = endpoint.map(str::to_string);
         let _ = s.save_prefs();
     }
+    if matches!(plan, PushPlan::Unregister { then_ask: true }) {
+        notifier::request_push_token();
+    }
+}
+
+enum PushPlan {
+    Register(String),
+    Unregister { then_ask: bool },
+}
+
+/// One push (un)registration: the challenge fetched and the post made without the session
+/// lock, which is taken only to sign. Each round trip bounded, as the HTTP client has no
+/// timeout of its own (a request on a connection that died does not return for minutes,
+/// and the next registration waits for this one).
+async fn signed_push(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    mailbox: &str,
+    endpoint: Option<&str>,
+) -> bool {
+    const STEP: std::time::Duration = if cfg!(test) {
+        std::time::Duration::from_secs(1)
+    } else {
+        std::time::Duration::from_secs(20)
+    };
+    let Ok(Ok(nonce)) = tokio::time::timeout(STEP, client.push_nonce(mailbox)).await else {
+        return false;
+    };
+    let signature = {
+        let s = inner.lock().await;
+        let Some(account) = s.account.as_ref() else {
+            return false;
+        };
+        Client::sign_push(account, mailbox, endpoint, &nonce)
+    };
+    let post = client.post_push(mailbox, endpoint, &nonce, &signature);
+    matches!(tokio::time::timeout(STEP, post).await, Ok(Ok(())))
 }
 
 pub(crate) fn spawn_push_registration(inner: &Arc<Mutex<Session>>) {
@@ -156,7 +185,11 @@ pub(crate) async fn maybe_auto_delivery_mode(inner: &Arc<Mutex<Session>>) {
     let play = h["play_services"].as_bool().unwrap_or(false);
     let up_live = eng().up_endpoint().is_some()
         || !h["up_distributor"].as_str().unwrap_or_default().is_empty();
-    let caps = client.server_capabilities().await.unwrap_or_default();
+    // Not asked is not "no push": an unlock offline must not move a device off its wake
+    // transport (it is asked again when the network is back).
+    let Ok(caps) = client.server_capabilities().await else {
+        return;
+    };
     let relay_fcm = caps.iter().any(|c| c == client_core::CAP_PUSH_FCM);
     let relay_webhook = caps.iter().any(|c| c == client_core::CAP_PUSH_WEBHOOK);
     // De-Googled phone, relay can wake, exactly ONE distributor installed and none
@@ -484,12 +517,16 @@ pub(crate) async fn headless_wake(inner: &Arc<Mutex<Session>>, wake_class: PushW
             Some(account) => {
                 if s.prefs.delivery_mode == "p" {
                     // Drain lifetime: install the account only; loops below.
-                    if install_unlocked_account(&mut s, account).await.is_err() {
+                    if install_unlocked_account(inner, &mut s, account)
+                        .await
+                        .is_err()
+                    {
                         notifier::drain_finished();
                         return;
                     }
-                    // The capability probe ran inside install; multi-device forwards
-                    // work in the drain exactly as on the socket.
+                    // The capability came in with the account (the relay's last answer,
+                    // or a bounded ask): multi-device forwards work in the drain exactly
+                    // as on the socket.
                 } else {
                     // Mode C/C+P: a wake means the persistent stack is down — bring
                     // the whole thing back up, then release the shortService.

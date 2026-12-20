@@ -52,11 +52,15 @@ pub struct Engine {
     conn_state: StdMutex<ConnState>,
     /// Network-change nudge: reconnect backoffs cut short when connectivity returns.
     net_nudge: tokio::sync::Notify,
+    /// The main delivery socket came up (see [`Engine::network_back`]).
+    socket_up: tokio::sync::Notify,
     /// Per-chat MessagingStyle line buffers (replayed on each post).
     notif_lines: StdMutex<HashMap<String, Vec<NotifLine>>>,
     /// Recently-notified msg ids (dedup ring; see [`SEEN_IDS_CAP`]).
     seen_ids: StdMutex<(VecDeque<String>, HashSet<String>)>,
-    /// The natively-ringing call (call_id / group call_instance), if any.
+    /// The natively-ringing call (call_id / group call_instance), if any. One per process
+    /// because one call slot per account means at most one ring (`call::route::call_slot_free`);
+    /// in the unit tests that makes it state every test shares (`test_device`).
     ring: StdMutex<Option<String>>,
     /// Presentation handles handed to the platform and not yet taken back. A handle that
     /// outlives its call is a system call nothing will ever disconnect.
@@ -84,14 +88,20 @@ static ENGINE: OnceLock<Engine> = OnceLock::new();
 pub fn global() -> &'static Engine {
     ENGINE.get_or_init(|| Engine {
         rt: tokio::runtime::Builder::new_multi_thread()
-            // Four, because a call in progress needs four things running at once and
-            // three of them are allowed to block their worker: the session loop (voice,
-            // on a hard 20 ms cadence), the video encode task, the video decode task
-            // (~10 ms per 1080p frame, and 20 of those a second), and the reliable-send
-            // task. On two workers a share could park both of them in codec work and the
-            // voice tick simply did not get scheduled — the same "everything went choppy"
-            // symptom as the wire-level stall, arriving by a different route. Idle
-            // workers cost a parked thread each, which is nothing next to that.
+            // Four, because a call in progress has four tasks that may all want to run
+            // at once: the session loop (voice, on a hard 20 ms cadence), the video
+            // encode task, the video decode task, and the reliable-send task. Idle
+            // workers cost a parked thread each.
+            //
+            // No codec work runs on these workers, and that is what keeps the voice tick
+            // on time — not their number. Tokio fires timers only from a worker that has
+            // parked: a poll that holds one for an encode (15 ms for a moving 720p
+            // screen in software) holds every timer on the runtime with it, the voice
+            // tick's included, though the other three are idle; a model of a two-way
+            // share ran the tick ~16 ms late in a third of its ticks with four, six or
+            // eight workers alike. Encoders and decoders run on threads of their own,
+            // one each per call (`client_core::media` → `offload`), and the tasks await
+            // them: the tick then never ran more than 5 ms late in the share harness.
             .worker_threads(4)
             .enable_all()
             .thread_name("sona-engine")
@@ -104,6 +114,7 @@ pub fn global() -> &'static Engine {
         open_chat: StdMutex::new(None),
         conn_state: StdMutex::new(ConnState::Off),
         net_nudge: tokio::sync::Notify::new(),
+        socket_up: tokio::sync::Notify::new(),
         notif_lines: StdMutex::new(HashMap::new()),
         seen_ids: StdMutex::new((VecDeque::new(), HashSet::new())),
         ring: StdMutex::new(None),
@@ -153,6 +164,11 @@ impl Engine {
 
     /// Emit a UI event. No-op when headless (the UI restores state on attach).
     pub fn emit<S: serde::Serialize + Clone>(&self, event: &str, payload: S) {
+        #[cfg(test)]
+        observed::record(format!(
+            "emit {event} {}",
+            serde_json::to_value(&payload).unwrap_or_default()
+        ));
         if let Some(app) = self.ui_handle() {
             let _ = app.emit(event, payload);
         }
@@ -315,6 +331,9 @@ impl Engine {
             return;
         }
         self.emit("conn", up);
+        if up {
+            self.socket_up.notify_waiters();
+        }
         let mut state = self.conn_state.lock().unwrap();
         if matches!(*state, ConnState::Connected | ConnState::Reconnecting) {
             let next = if up {
@@ -343,18 +362,33 @@ impl Engine {
         *self.conn_state.lock().unwrap()
     }
 
-    /// Connectivity returned (ConnectivityManager callback): cut every reconnect
-    /// backoff short so delivery loops retry immediately. Android-only caller
-    /// (`jni_entry`); desktop relies on the watchdog alone.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Connectivity returned (ConnectivityManager callback), or a call dropped and is to be
+    /// resumed (`delivery_link::call_dropped`): cut every reconnect backoff short so
+    /// delivery loops retry immediately.
     pub fn nudge_network(&self) {
         self.net_nudge.notify_waiters();
     }
 
-    /// Wait out a backoff delay, returning early on a network-change nudge.
+    /// Until there is a sign the network is back: the platform said so, or the delivery
+    /// socket came up. For what retries on its own cadence but should not wait for it then
+    /// (`call::group_recover`).
+    pub async fn network_back(&self) {
+        tokio::select! {
+            _ = self.net_nudge.notified() => {}
+            _ = self.socket_up.notified() => {}
+        }
+    }
+
+    /// Until the platform says the network changed (or a call began being resumed).
+    pub async fn network_changed(&self) {
+        self.net_nudge.notified().await;
+    }
+
+    /// Wait out a backoff delay, returning early on a network-change nudge — and never long
+    /// while a dropped call is being resumed (see `delivery_link`).
     pub async fn backoff_sleep(&self, delay: std::time::Duration) {
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
+            _ = tokio::time::sleep(crate::delivery_link::backoff(delay)) => {}
             _ = self.net_nudge.notified() => {}
         }
     }
@@ -468,6 +502,10 @@ impl Engine {
     /// calls — the system call exists even when the app is on screen and no notification
     /// is posted.
     pub fn show_ring(&self, ring_id: &str, title: &str, is_group: bool) {
+        #[cfg(test)]
+        observed::record(format!("show_ring {ring_id}"));
+        #[cfg(test)]
+        crate::test_device::check_own("presenting a ring");
         *self.ring.lock().unwrap() = Some(ring_id.to_string());
         notifier::show_call(ring_id, title, is_group);
     }
@@ -483,6 +521,8 @@ impl Engine {
     /// the cancel it triggered was refused by a guard that had never been told about the
     /// ring.
     pub fn show_locked_ring(&self) {
+        #[cfg(test)]
+        crate::test_device::check("presenting the locked ring");
         *self.ring.lock().unwrap() = Some(notifier::LOCKED_CALL_RING.to_string());
         notifier::show_generic(notifier::Generic::LockedCall);
     }
@@ -510,6 +550,8 @@ impl Engine {
     /// `LOCKED_CALL_RING` cannot keep [`ring_active`](Self::ring_active) true and silence
     /// the in-app ringtone of the next call.
     pub fn clear_generics(&self) {
+        #[cfg(test)]
+        crate::test_device::check("clearing the locked generics");
         let mut ring = self.ring.lock().unwrap();
         if ring.as_deref() == Some(notifier::LOCKED_CALL_RING) {
             *ring = None;
@@ -522,6 +564,8 @@ impl Engine {
     /// lifecycle and audio route (`internal/CALL_PLAN.md` §7.3). Off Android this is a no-op and
     /// the shell keeps its own ring, unchanged.
     pub fn start_system_call(&self, ring_id: &str, title: &str, video: bool, incoming: bool) {
+        #[cfg(test)]
+        observed::record(format!("system_call {ring_id} incoming={incoming}"));
         // Tracked whether or not the platform took it: on a target with no Telecom the set
         // is what proves the shell balances its own bookkeeping, and on Android an
         // untracked handle is a handle nothing will ever disconnect.
@@ -608,6 +652,12 @@ impl Engine {
         notifier::accept_call(ring_id);
         {
             let mut ring = self.ring.lock().unwrap();
+            #[cfg(test)]
+            if ring_id == notifier::LOCKED_CALL_RING {
+                crate::test_device::check("answering the locked ring");
+            } else if ring.as_deref() == Some(ring_id) {
+                crate::test_device::check_own("answering the ring that is showing");
+            }
             // The *bookkeeping* stays guarded: a stale handle must not wipe the record of a
             // ring that really is showing (A-12's cancel depends on that record).
             if ring.as_deref() == Some(ring_id) {
@@ -654,6 +704,12 @@ impl Engine {
         // ring that really is showing, which is what `ring_active` reads to keep the
         // in-app ringtone and the native one from sounding at once.
         let mut ring = self.ring.lock().unwrap();
+        #[cfg(test)]
+        if ring_id == notifier::LOCKED_CALL_RING {
+            crate::test_device::check("cancelling the locked ring");
+        } else if ring.as_deref() == Some(ring_id) {
+            crate::test_device::check_own("cancelling the ring that is showing");
+        }
         if ring.as_deref() == Some(ring_id) {
             *ring = None;
         }
@@ -662,6 +718,8 @@ impl Engine {
     /// Whether a native ring notification is currently sounding (any call). The
     /// in-app ringtone checks this so the two never sound at once.
     pub fn ring_active(&self) -> bool {
+        #[cfg(test)]
+        crate::test_device::check("reading the ring slot");
         self.ring.lock().unwrap().is_some()
     }
 
@@ -738,9 +796,21 @@ impl Backoff {
     /// time-seeded xorshift — it spreads a thundering herd; it needs no crypto
     /// quality (this crate deliberately has no direct `rand` dependency).
     pub fn next_delay(&mut self) -> std::time::Duration {
+        self.next_delay_while(crate::delivery_link::urgent())
+    }
+
+    /// [`next_delay`](Self::next_delay) with the delivery socket's urgency named, so a
+    /// test reads its own rather than the process's.
+    fn next_delay_while(&mut self, urgent: bool) -> std::time::Duration {
         let base = 1u64 << self.attempt.min(6); // 1,2,4,…,60 (capped below)
         let base = base.min(60);
-        self.attempt = self.attempt.saturating_add(1);
+        // Tries made every couple of seconds while a dropped call is being resumed
+        // (`delivery_link`) do not count: a network that stayed down through the whole
+        // window is otherwise left a minute between tries once it closes, and the next
+        // call cannot ring for that long after the network is back.
+        if !urgent {
+            self.attempt = self.attempt.saturating_add(1);
+        }
         let mut x = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() as u64 | 1)
@@ -760,17 +830,41 @@ impl Default for Backoff {
     }
 }
 
+/// What this thread asked of the page and the platform — UI events, native rings, system
+/// calls — for tests to read back: in a unit test neither the webview nor Telecom is there
+/// to see it.
+#[cfg(test)]
+pub(crate) mod observed {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(what: String) {
+        SEEN.with(|seen| seen.borrow_mut().push(what));
+    }
+
+    /// Everything recorded on this thread since the last call.
+    pub(crate) fn take() -> Vec<String> {
+        SEEN.with(|seen| seen.borrow_mut().drain(..).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Backoff;
 
     // The backoff must grow exponentially toward the 60 s cap, always inside the
     // ±30 % jitter envelope, and reset cleanly.
+    //
+    // The urgency is named rather than read: the delivery socket's is one per process, and
+    // a resume begun by any other test would hold the counter still for its whole window.
     #[test]
     fn backoff_grows_jitters_and_resets() {
         let mut b = Backoff::new();
         for expected_base in [1u64, 2, 4, 8, 16, 32, 60, 60, 60] {
-            let d = b.next_delay().as_millis() as u64;
+            let d = b.next_delay_while(false).as_millis() as u64;
             let lo = expected_base * 700;
             let hi = expected_base * 1300;
             assert!(
@@ -779,10 +873,28 @@ mod tests {
             );
         }
         b.reset();
-        let d = b.next_delay().as_millis() as u64;
+        let d = b.next_delay_while(false).as_millis() as u64;
         assert!(
             (700..=1300).contains(&d),
             "reset must return to ~1s, got {d}ms"
         );
+    }
+
+    // Tries made while a dropped call is being resumed do not count toward the backoff.
+    #[test]
+    fn tries_while_a_resume_is_pending_do_not_count() {
+        let mut b = Backoff::new();
+        b.next_delay_while(false);
+        for _ in 0..5 {
+            let d = b.next_delay_while(true).as_millis() as u64;
+            assert!(
+                (1400..=2600).contains(&d),
+                "urgent try moved the base: {d}ms"
+            );
+        }
+        let d = b.next_delay_while(false).as_millis() as u64;
+        assert!((1400..=2600).contains(&d), "{d}ms");
+        let d = b.next_delay_while(false).as_millis() as u64;
+        assert!((2800..=5200).contains(&d), "{d}ms");
     }
 }

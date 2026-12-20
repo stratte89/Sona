@@ -66,6 +66,7 @@ function stepChat(dir) {
 }
 
 document.addEventListener('keydown', (e) => {
+  if (CALL_WINDOW) return; // a call's own window has no chats to switch or screens to leave
   const mod = e.ctrlKey || e.metaKey;
   if (mod && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); openQuickSwitcher(); return; }
   if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); stepChat(-1); return; }
@@ -90,4 +91,6 @@ document.addEventListener('keydown', (e) => {
 // Deferred cross-file handler wiring (defined in later scripts; bound after load).
 $('#ch-settings').onclick = openSettings;
 
-boot();
+// A call's own window shows the call and nothing else (91-callwin.js).
+if (CALL_WINDOW) bootCallWindow();
+else boot();

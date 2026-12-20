@@ -35,14 +35,22 @@ update channel — without that file, builds ship with in-app updates disabled).
 
 ## What the script does (and why — each was a real failure on this box)
 
-1. **Desktop .deb**: `cargo tauri build --bundles deb`. No special env needed.
+1. **Desktop .deb**: `cargo tauri build --bundles deb`. One thing can be missing on a
+   fresh machine: **libasound2-dev** (cpal's ALSA host needs its headers; without them
+   alsa-sys' build script fails with "system library `alsa` … was not found"). The script
+   checks `pkg-config --exists alsa` and, if it is absent, unpacks the package into
+   `~/.local/opt/sysdev` with `apt-get download` + `dpkg-deb -x` and exports
+   `PKG_CONFIG_PATH` — no root. To run cargo by hand on such a machine (tests, clippy),
+   export `PKG_CONFIG_PATH=$HOME/.local/opt/sysdev/pkgconfig` first.
 2. **Android hardening**: runs `clients/desktop/scripts/harden-android.sh`, then pins
    `usesCleartextTraffic="false"` in the generated manifest (Tauri ships it as a
    `${usesCleartextTraffic}` placeholder that the harden `--check` misreads as MISSING),
    then re-checks (`--check` must exit 0).
 3. **Android .apk**: `cargo tauri android build --target aarch64 --apk`, with:
    - **`JAVA_HOME` → JDK 17 or 21.** JDK 25 breaks Gradle 8.14 / AGP 8.11
-     (`configuring project ':buildSrc' > 25.0.2`). Script auto-picks 21, else 17.
+     (`configuring project ':buildSrc' > 25.0.2`). Script auto-picks 21, else 17 —
+     from `~/jdk`, `/usr/lib/jvm`, `~/.jdks` (IDE-managed) or `~/.sdkman`, and never
+     from the ambient `$JAVA_HOME` (SDKMAN's `current` is often 25).
    - **`CMAKE` → bundled pip cmake 3.27.7** at
      `~/.local/lib/python3*/site-packages/cmake/data/bin/cmake`. System cmake 3.28 fails
      NDK-30 detection on a fresh configure (`Android-Determine … Neither the NDK or a
@@ -84,7 +92,8 @@ SmartScreen will warn on first run — expected.
 - `cargo-tauri` (2.11+), Android SDK at `~/Android/Sdk`, NDK 30, release keystore wired
   via `gen/android/keystore.properties` (the harden script's step 12).
 - pip cmake package present (for the bundled 3.27.7 binary).
-- A JDK 17 or 21 installed under `~/jdk` or `/usr/lib/jvm`.
+- A JDK 17 or 21 installed under `~/jdk`, `/usr/lib/jvm`, `~/.jdks` or `~/.sdkman`.
+- `rsign` (`cargo install rsign2`) for `deploy/publish-updates.sh`.
 
 ## Extending
 - **Need armv7 / older phones or emulator ABIs (x86):** the arm64-only limit is the Opus

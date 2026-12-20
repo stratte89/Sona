@@ -80,7 +80,7 @@ pub async fn link_start(
         }
     }
     let qr = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    s.multi_device = true;
+    crate::cmd::unlock_steps::remember_multi_device(&mut s, true);
     s.pending_link = Some((account, req));
     Ok(qr)
 }
@@ -166,7 +166,7 @@ pub async fn authorize_device(
         .authorize_link(account, &mut sess.history, &req, &account_password)
         .await
         .map_err(|e| e.to_string())?;
-    s.multi_device = true;
+    crate::cmd::unlock_steps::remember_multi_device(&mut s, true);
     s.persist()?;
     Ok(seq)
 }
@@ -200,7 +200,7 @@ pub async fn complete_link_cmd(
     let id = account.account_id().to_string();
     s.account = Some(account);
     s.history = result.history;
-    s.multi_device = true;
+    crate::cmd::unlock_steps::remember_multi_device(&mut s, true);
     s.persist()?;
     spawn_subscriber(&state.inner, &mut s);
     let view = LinkCompleteView {
@@ -418,18 +418,48 @@ pub async fn accept_primary_cmd(
 /// "none" (nothing pending), "pending", or "demoted". Cheap when nothing is pending.
 #[tauri::command]
 pub async fn check_transfer_cmd(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let mut s = state.inner.lock().await;
-    // A recorded pending transfer polls. Beyond that, any multi-device primary
-    // reconciles against the KT log — a crash that lost the pending marker after the
-    // offer went out must not leave a device that thinks it is primary while the
-    // binding (and the account mailbox) already moved. Single-device accounts
-    // (no roster ever published) skip the network entirely.
-    let multi_device_primary =
-        s.history.is_primary_device() && s.history.self_roster_seq().is_some();
-    if s.history.pending_demotion().is_none() && !multi_device_primary {
-        return Ok("none".into());
+    check_transfer(&state.inner).await
+}
+
+pub(crate) async fn check_transfer(inner: &Arc<Mutex<Session>>) -> Result<String, String> {
+    // The page asks this after every unlock, and polls it while an offer is out.
+    let (snap, username, hash, my_key) = {
+        let s = inner.lock().await;
+        // A recorded pending transfer polls. Beyond that, any multi-device primary
+        // reconciles against the KT log — a crash that lost the pending marker after the
+        // offer went out must not leave a device that thinks it is primary while the
+        // binding (and the account mailbox) already moved. Single-device accounts
+        // (no roster ever published) skip the network entirely.
+        let multi_device_primary =
+            s.history.is_primary_device() && s.history.self_roster_seq().is_some();
+        if s.history.pending_demotion().is_none() && !multi_device_primary {
+            return Ok("none".into());
+        }
+        let snap = cmd::off_lock::Snapshot::take(&s)?;
+        let account = s.account.as_ref().ok_or("locked")?;
+        (
+            snap,
+            account.account_id().to_string(),
+            account.identity_hash().as_str().to_string(),
+            account.ratchet_ref().identity_key(),
+        )
+    };
+    // Whether the binding is still ours — the answer nearly always — is asked of the relay
+    // with the session lock released (`off_lock`).
+    let still_primary = snap
+        .client
+        .still_bound_to(&hash, &my_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut s = inner.lock().await;
+    snap.holds(&s)?;
+    if still_primary {
+        Client::drop_stale_demotion(&mut s.history, &username);
+        return Ok("pending".into());
     }
-    let client = s.client.clone().ok_or("not configured")?;
+    // The binding moved (once, at the end of a transfer, with the relay just heard from):
+    // the demotion itself, under the lock as before.
+    let client = snap.client.clone();
     let sess = &mut *s;
     let account = sess.account.as_ref().ok_or("locked")?;
     let demoted = client
@@ -452,7 +482,7 @@ pub async fn check_transfer_cmd(state: tauri::State<'_, AppState>) -> Result<Str
         }
     }
     s.persist()?;
-    spawn_subscriber(&state.inner, &mut s);
+    spawn_subscriber(inner, &mut s);
     Ok("demoted".into())
 }
 

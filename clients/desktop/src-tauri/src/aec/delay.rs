@@ -136,6 +136,9 @@ const WHITENING: f32 = 0.0;
 /// reference is the only thing that knows where its own echo is, and where it is silent
 /// there is nothing to find.
 const REF_MASK: f32 = 0.5;
+/// A reference window is judged as having at least this fraction of the loudest
+/// window's energy. See where it is used.
+const WINDOW_FLOOR: f64 = 0.01;
 /// Half-width of the neighbourhood around the winner excluded when looking for a rival,
 /// in samples. A real peak has width — its own shoulders are not competition.
 const EXCLUDE: usize = 240; // 5 ms
@@ -221,11 +224,27 @@ fn estimate_with(
         .sum::<f64>()
         .sqrt();
     let win = capture.len();
+    let window = |k: usize| {
+        let hi = (k + win).min(reference.len());
+        (energy[hi] - energy[k.min(hi)]).max(0.0)
+    };
+    // ... but not by *less* than a window worth judging against. Normalising is what
+    // stops a loud stretch of reference from winning on volume; it also hands the prize
+    // to any lag whose window is nearly silent, because whatever little that window
+    // correlates with is divided by next to nothing. Speech is mostly such windows —
+    // the gaps between words, a far end that is muted or gated, the zeros playout
+    // writes when its queue runs dry — and the estimator locked onto them with complete
+    // confidence (a peak eight times its rival, at the wrong lag), which also switched
+    // off the wide scan that exists to catch a wrong lock. So a window is counted as
+    // having at least a hundredth of the energy of the loudest one in the search: quiet
+    // enough to change nothing between windows that all contain speech, and enough that
+    // near-silence can no longer outbid it.
+    let loudest = (0..=max_lag).map(window).fold(0.0f64, f64::max);
+    let quietest_counted = loudest * WINDOW_FLOOR;
     for (k, v) in rr.iter_mut().enumerate().take(max_lag + 1) {
         // Correlation index `k` read the reference starting at `k` (see below), so that is
         // the window whose energy this lag must be judged against.
-        let hi = (k + win).min(reference.len());
-        let ref_e = (energy[hi] - energy[k.min(hi)]).max(0.0).sqrt();
+        let ref_e = window(k).max(quietest_counted).sqrt();
         let denom = ref_e * cap_norm;
         *v = if denom > 1e-12 {
             (*v as f64 / denom) as f32

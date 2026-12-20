@@ -80,6 +80,19 @@ object MediaBridge {
   // Pulls one 20 ms playout frame (1920 bytes, mono PCM16 LE) from Rust into `out`;
   // returns the bytes written, or 0 when nothing is buffered (write silence instead).
   @JvmStatic external fun nativeVoicePlayoutFrame(out: ByteArray): Int
+  // The AudioTrack ran dry: its buffer — and with it the jitter cushion the Rust pump
+  // built — is gone, so the pump must build a new (deeper) one instead of resuming a
+  // frame at a time into an empty track. `getUnderrunCount` is the only honest signal
+  // here: the writer below blocks, so from Rust a starving track and a healthy one look
+  // exactly alike.
+  @JvmStatic external fun nativeVoicePlayoutUnderrun()
+  // A capture of ours stopped without the user turning it off: the screen-share consent
+  // declined, the projection stopped from the system's own UI or never granted, the camera
+  // permission refused, the camera unopenable. Rust turns the call's switch off, as the
+  // button would, and tells the page — which otherwise kept the button lit and the tile
+  // on "starting…". `track`: TRACK_CAMERA or TRACK_SCREEN; `declined`: the user said no
+  // (rather than it failing). Rust: `android_media.rs`, `..._nativeCaptureLost`.
+  @JvmStatic external fun nativeCaptureLost(track: Int, declined: Boolean)
 
   /** Call-audio route changed (device plugged/unplugged, auto-switch): JSON of
    *  audioRoutesJson, pushed so the in-call UI adapts live. */
@@ -133,8 +146,8 @@ object MediaBridge {
       if (activity.checkSelfPermission(android.Manifest.permission.CAMERA)
         != PackageManager.PERMISSION_GRANTED
       ) {
-        // First use: ask. The user re-taps the camera button after granting (the
-        // Rust side keeps the toggle state; frames simply start flowing then).
+        // First use: ask. A grant starts the camera from `onPermissionResult` (the Rust
+        // side keeps the toggle on meanwhile); a refusal turns the toggle off.
         activity.requestPermissions(arrayOf(android.Manifest.permission.CAMERA), REQ_CAMERA_PERM)
         return@ui
       }
@@ -154,7 +167,13 @@ object MediaBridge {
    * the user waits forever. Bounded ladder; success resets it.
    */
   private fun retryCamera(activity: Activity) {
-    if (!camWanted || camRetries >= CAM_RETRIES) return
+    if (!camWanted) return
+    if (camRetries >= CAM_RETRIES) {
+      // Out of retries: the camera is not coming. Said, so the switch goes off.
+      camWanted = false
+      nativeCaptureLost(TRACK_CAMERA, false)
+      return
+    }
     camRetries++
     Handler(Looper.getMainLooper()).postDelayed({
       if (camWanted && camDevice == null) {
@@ -184,7 +203,12 @@ object MediaBridge {
     val id = mgr.cameraIdList.firstOrNull { cid ->
       mgr.getCameraCharacteristics(cid)
         .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-    } ?: mgr.cameraIdList.firstOrNull() ?: return
+    } ?: mgr.cameraIdList.firstOrNull() ?: run {
+      // No camera on this device at all.
+      camWanted = false
+      nativeCaptureLost(TRACK_CAMERA, false)
+      return
+    }
 
     // Camera sensors are landscape-mounted: compute the clockwise rotation that makes
     // the frame upright for the current display orientation (Camera2's JPEG-orientation
@@ -282,7 +306,7 @@ object MediaBridge {
 
   @Volatile private var projection: MediaProjection? = null
   private var vDisplay: VirtualDisplay? = null
-  private var screenReader: ImageReader? = null
+  @Volatile private var screenReader: ImageReader? = null
   private var screenThread: HandlerThread? = null
   @Volatile private var screenWanted = false
   @Volatile private var audioWanted = false
@@ -302,16 +326,22 @@ object MediaBridge {
   }
 
   @JvmStatic
-  fun stopScreen(activity: Activity) {
+  // A Context, not an Activity: a call can end — the peer hangs up, the network gives up —
+  // with no Activity alive (the app in the background, the task swiped away), and the
+  // projection and its foreground service must stop then too. Stopping a service is
+  // anything's job that is a Context; only *starting* a share needs the Activity (the
+  // consent dialog).
+  fun stopScreen(ctx: Context) {
     screenWanted = false
     audioWanted = false
     ui {
       stopAudioCapture()
+      displayListener?.let { (dm, l) -> dm.unregisterDisplayListener(l) }; displayListener = null
       vDisplay?.release(); vDisplay = null
       screenReader?.close(); screenReader = null
       projection?.stop(); projection = null
-      screenThread?.quitSafely(); screenThread = null
-      activity.stopService(Intent(activity, MediaProjectionService::class.java))
+      screenThread?.quitSafely(); screenThread = null; screenHandler = null
+      ctx.stopService(Intent(ctx, MediaProjectionService::class.java))
     }
   }
 
@@ -319,7 +349,14 @@ object MediaBridge {
   @JvmStatic
   fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
     if (requestCode != REQ_SCREEN) return
-    if (resultCode != Activity.RESULT_OK || data == null || !screenWanted) return
+    if (!screenWanted) return
+    if (resultCode != Activity.RESULT_OK || data == null) {
+      // The consent dialog was declined (or dismissed): no share is coming. Said, so the
+      // switch goes off rather than staying lit with nothing behind it.
+      screenWanted = false
+      nativeCaptureLost(TRACK_SCREEN, true)
+      return
+    }
     // Android 10+: the projection may only be created from a foreground service of
     // type mediaProjection — start it and continue there.
     MediaProjectionService.consent = Pair(resultCode, data)
@@ -332,26 +369,110 @@ object MediaBridge {
   internal fun beginProjection(service: Service, resultCode: Int, data: Intent) {
     if (!screenWanted) return
     val mpm = service.getSystemService(MediaProjectionManager::class.java) ?: return
-    val mp = mpm.getMediaProjection(resultCode, data) ?: return
+    val mp = mpm.getMediaProjection(resultCode, data) ?: run {
+      // Consent given and still no projection: the share is not coming. (Rust's stop
+      // takes the foreground service down with it.)
+      screenWanted = false
+      nativeCaptureLost(TRACK_SCREEN, false)
+      return
+    }
     projection = mp
+    contentSized = false
+    // Every callback below is delivered on this (main) thread, where `stopScreen` tears
+    // the share down too: the virtual display and its reader change hands on one thread.
     mp.registerCallback(object : MediaProjection.Callback() {
-      override fun onStop() { screenWanted = false; audioWanted = false }
+      override fun onStop() {
+        // Stopped by the system or from its own UI ("stop sharing"), not by us:
+        // `stopScreen` clears `screenWanted` before it stops the projection, and
+        // `projection` after — so our own stop never reports itself.
+        val bySystem = screenWanted && projection === mp
+        screenWanted = false; audioWanted = false
+        if (bySystem) nativeCaptureLost(TRACK_SCREEN, false)
+      }
+
+      // Android 14+: the size of what is being captured — the whole display, or the one
+      // app chosen in the consent dialog — at the start and whenever it changes (the
+      // phone turned sideways, the app's window resized). The truth for both kinds of
+      // capture, so from here on it is the only thing that resizes the share.
+      override fun onCapturedContentResize(width: Int, height: Int) {
+        if (projection !== mp) return
+        contentSized = true
+        resizeShare(width, height, "content")
+      }
     }, null)
 
     val dm: DisplayMetrics = service.resources.displayMetrics
-    // Cap the virtual display at 1280 wide: keeps RGBA copies + encode tractable on
-    // phones (the desktop peer sees a crisp-enough 720p-class share).
-    var w = dm.widthPixels; var h = dm.heightPixels
-    while (w > 1280) { w /= 2; h /= 2 }
-    w = w and 1.inv(); h = h and 1.inv()
+    shareDpi = dm.densityDpi
+    val (dw, dh) = displaySize(service) ?: Pair(dm.widthPixels, dm.heightPixels)
+    val (w, h) = shareSize(dw, dh)
 
     val thread = HandlerThread("sona-screen").apply { start() }
     screenThread = thread
     val handler = Handler(thread.looper)
-    val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+    screenHandler = handler
+    val reader = newScreenReader(w, h, handler)
     screenReader = reader
+    vDisplay = mp.createVirtualDisplay(
+      "sona-share", w, h, shareDpi,
+      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, handler
+    )
+    // Before Android 14 nothing tells a projection its content changed size: follow the
+    // display itself. (On 14+ the projection's own callback above takes over at once.)
+    displayListener?.let { (m, l) -> m.unregisterDisplayListener(l) }; displayListener = null
+    val dmgr = service.getSystemService(DisplayManager::class.java)
+    if (dmgr != null) {
+      val appCtx = service.applicationContext
+      val listener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+          if (displayId != android.view.Display.DEFAULT_DISPLAY) return
+          if (projection !== mp || contentSized) return
+          val (nw, nh) = displaySize(appCtx) ?: return
+          resizeShare(nw, nh, "display")
+        }
+      }
+      dmgr.registerDisplayListener(listener, null)
+      displayListener = Pair(dmgr, listener)
+    }
+    if (audioWanted) startAudioCapture()
+  }
+
+  // The share follows the screen it captures. The virtual display was once sized at
+  // consent and never again, so a phone turned sideways sent its landscape picture shrunk
+  // into the old portrait frame, black above and below, for as long as the share ran.
+  // Now a new size gets a new virtual display size and a reader of that size; the engine
+  // sees frames of the new size, starts its encoder again at that size with a keyframe,
+  // and the viewer's picture takes the new shape.
+  private var screenHandler: Handler? = null
+  private var shareDpi = 0
+  @Volatile private var contentSized = false
+  private var displayListener: Pair<DisplayManager, DisplayManager.DisplayListener>? = null
+
+  /** The default display's full size as it stands now (rotation included), or null. */
+  private fun displaySize(ctx: Context): Pair<Int, Int>? {
+    val d = ctx.getSystemService(DisplayManager::class.java)
+      ?.getDisplay(android.view.Display.DEFAULT_DISPLAY) ?: return null
+    val p = android.graphics.Point()
+    @Suppress("DEPRECATION")
+    d.getRealSize(p)
+    return if (p.x > 0 && p.y > 0) Pair(p.x, p.y) else null
+  }
+
+  /** What the virtual display is sized at for content of `w`×`h`: at most 1280 wide —
+   * keeps the RGBA copies tractable on phones (the Rust side bounds the longer side). */
+  private fun shareSize(w0: Int, h0: Int): Pair<Int, Int> {
+    var w = w0; var h = h0
+    while (w > 1280) { w /= 2; h /= 2 }
+    return Pair(w and 1.inv(), h and 1.inv())
+  }
+
+  private fun newScreenReader(w: Int, h: Int, handler: Handler): ImageReader {
+    val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
     var last = 0L
     reader.setOnImageAvailableListener({ r ->
+      // A reader just replaced by a resize: its last frames are dropped with it.
+      if (r !== screenReader) return@setOnImageAvailableListener
       val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
       try {
         val now = android.os.SystemClock.uptimeMillis()
@@ -374,12 +495,42 @@ object MediaBridge {
         img.close()
       }
     }, handler)
-    vDisplay = mp.createVirtualDisplay(
-      "sona-share", w, h, dm.densityDpi,
-      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, handler
-    )
-    if (audioWanted) startAudioCapture()
+    return reader
   }
+
+  /** Main thread. Content of `cw`×`ch` is now on screen: resize the share to it. */
+  private fun resizeShare(cw: Int, ch: Int, why: String) {
+    if (cw <= 0 || ch <= 0 || !screenWanted) return
+    val vd = vDisplay ?: return
+    val old = screenReader ?: return
+    val handler = screenHandler ?: return
+    val (w, h) = shareSize(cw, ch)
+    if (w < 16 || h < 16 || (w == old.width && h == old.height)) return
+    android.util.Log.i("SonaMedia", "share resized to ${w}x$h ($why ${cw}x$ch)")
+    val reader = newScreenReader(w, h, handler)
+    screenReader = reader
+    vd.resize(w, h, shareDpi)
+    vd.surface = reader.surface
+    // Closed on its own thread, after any frame callback of it already queued there.
+    handler.post { old.close() }
+    // The capture sends a frame only when what it shows changes. A single app that sits
+    // still after turning can leave the last frame sent one taken mid-turn (seen on
+    // Android 16: the landscape picture still at the portrait scale, cropped, until the
+    // app next drew). Once the turn has settled, detach and re-attach the reader: the
+    // platform composes the capture afresh into it, at the new size, whether or not
+    // anything moved. Same size, so the encoder carries on; one extra frame.
+    val gen = ++resizeGen
+    for (delay in longArrayOf(1000L, 3000L)) {
+      mainHandler.postDelayed({
+        if (gen == resizeGen && screenWanted && vDisplay === vd && screenReader === reader) {
+          vd.surface = null
+          vd.surface = reader.surface
+        }
+      }, delay)
+    }
+  }
+  private var resizeGen = 0
+  private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
   // ── System audio (AudioPlaybackCapture, rides the projection) ─────────────────
 
@@ -482,6 +633,18 @@ object MediaBridge {
   /** MainActivity forwards onRequestPermissionsResult here (injected by harden-android.sh). */
   @JvmStatic
   fun onPermissionResult(activity: Activity, requestCode: Int) {
+    if (requestCode == REQ_CAMERA_PERM) {
+      if (!camWanted) return
+      if (activity.checkSelfPermission(android.Manifest.permission.CAMERA)
+        == PackageManager.PERMISSION_GRANTED
+      ) {
+        startCamera(activity) // granted mid-call: the camera starts now
+      } else {
+        camWanted = false
+        nativeCaptureLost(TRACK_CAMERA, true)
+      }
+      return
+    }
     if (requestCode != REQ_MIC_PERM) return
     if (voiceWanted &&
       activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -615,16 +778,18 @@ object MediaBridge {
   }
 
   @JvmStatic
-  fun stopVoiceMic(activity: Activity) {
+  // Any Context, not an Activity: a call can end with no Activity alive (the engine runs
+  // on in its service), and everything here is the application's to do anyway.
+  fun stopVoiceMic(ctx: Context) {
     voiceWanted = false
     micPromptShown = false
     voiceCtx = null
     // The hold and the proximity lock both end with the call. Stopping the service releases
     // the lock too (`onDestroy`), so a crash between here and there cannot leave the screen
     // blanked.
-    CallAudioService.stop(activity.applicationContext)
+    CallAudioService.stop(ctx.applicationContext)
     ui {
-      val am = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
       releaseVoiceMic()
       endRouteSession()
       // Leave in-call routing/mode with the call.
@@ -690,6 +855,7 @@ object MediaBridge {
       track.play()
       voicePlayThread = Thread({
         val buf = ByteArray(1920) // one 20 ms mono frame
+        var underruns = 0
         while (voicePlayWanted && voiceTrack === track) {
           if (nativeVoicePlayoutFrame(buf) > 0) {
             // Blocking write paces the loop at 20 ms. A negative result is
@@ -699,10 +865,27 @@ object MediaBridge {
               ui { if (voicePlayWanted && voiceTrack === track) { releaseVoicePlayout(); ensureVoicePlayout(0) } }
               break
             }
+            // Cheap (a counter read on the track), and checked here rather than in the
+            // branch below because a track can starve while frames are still arriving —
+            // which is precisely the choppy call, not the silent one.
+            // The call can end between the write and this read: `releaseVoicePlayout`
+            // (main thread) frees the track under this loop, and the read then throws —
+            // uncaught on this thread it took the whole app down just after a hang-up.
+            val n = try {
+              track.underrunCount
+            } catch (_: IllegalStateException) {
+              break
+            }
+            if (n > underruns) {
+              underruns = n
+              nativeVoicePlayoutUnderrun()
+            }
           } else {
-            // Underrun: let the track drain (brief silence) instead of stuffing
-            // zero frames — writing silence would keep the 200 ms track buffer
-            // permanently full, freezing that much extra latency into the call.
+            // Nothing to hand over: either the pump is holding frames back while it
+            // rebuilds its cushion, or the far end has genuinely gone quiet. Let the
+            // track play out what it holds instead of stuffing zero frames — writing
+            // silence would keep the 200 ms track buffer permanently full, freezing
+            // that much extra latency into the call.
             Thread.sleep(5)
           }
         }
@@ -1046,19 +1229,56 @@ class CallAudioService : Service() {
 
     @Volatile private var live: CallAudioService? = null
 
+    // A service started with `startForegroundService` and stopped before its
+    // `onStartCommand` has called `startForeground` takes the whole app down
+    // ("did not then call Service.startForeground()"), after the call it belonged to has
+    // ended. The microphone's watchdog starts this every two seconds while the mic gives
+    // nothing (permission refused), so a hang-up could land in that window: seen on the
+    // emulator, the process killed half a second after leaving a group call. A stop that
+    // finds a start still on its way leaves it to that start: `onStartCommand` goes into
+    // the foreground as it must, sees the call is over, and stops itself.
+    @Volatile private var wanted = false
+    private val starting = java.util.concurrent.atomic.AtomicInteger(0)
+    /** Every start ever asked for: a later start voids an earlier stop's fallback. */
+    private val issued = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** Start (or keep) the call-audio hold. **Must** be called from the foreground. */
     fun start(activity: Activity) {
+      wanted = true
       val i = Intent(activity, CallAudioService::class.java)
+      issued.incrementAndGet()
+      starting.incrementAndGet()
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) activity.startForegroundService(i)
         else activity.startService(i)
       } catch (_: Throwable) {
         // Refused (the app was backgrounded in the meantime): the call still runs, it just
         // loses the mic on lock — the state this fixes, not a new failure.
+        starting.decrementAndGet()
       }
     }
 
     fun stop(ctx: Context) {
+      wanted = false
+      if (starting.get() > 0) {
+        // Left to the start on its way. Should that start never arrive (the count leaked
+        // by some path not seen), this hold and its notification must still not outlive
+        // the call: long after any pending `onStartCommand` has run, a call still over —
+        // and no start asked for since, which would have its own `onStartCommand` due —
+        // stops the service anyway.
+        val app = ctx.applicationContext
+        val seen = issued.get()
+        Handler(Looper.getMainLooper()).postDelayed({
+          if (!wanted && issued.get() == seen) {
+            starting.set(0)
+            try {
+              app.stopService(Intent(app, CallAudioService::class.java))
+            } catch (_: Throwable) {
+            }
+          }
+        }, 10_000L)
+        return
+      }
       try {
         ctx.stopService(Intent(ctx, CallAudioService::class.java))
       } catch (_: Throwable) {
@@ -1137,11 +1357,22 @@ class CallAudioService : Service() {
       } else {
         startForeground(NOTE_ID, note)
       }
-    } catch (_: Throwable) {
-      // The five-second `startForegroundService` deadline is cancelled by stopping, and a
-      // refused hold must not cost the call.
-      stopSelf()
+    } catch (e: Throwable) {
+      // A refused hold must not cost the call: stop, as always here. (Whether the platform
+      // still counts this start as owing `startForeground` after refusing it is not
+      // something this path has been seen to settle; it is unchanged.)
+      android.util.Log.w("SonaMedia", "call-audio hold refused: $e")
+      starting.decrementAndGet()
+      // `startId`, not a plain stop: a newer start already on its way (a new call begun
+      // meanwhile) still owes `startForeground`, and stopping under it would take the
+      // app down. With an id that is no longer the latest, this does nothing.
+      stopSelf(startId)
       return START_NOT_STICKY
+    }
+    // In the foreground now: a stop that came while this start was on its way is ours.
+    if (starting.decrementAndGet() <= 0) {
+      starting.set(0)
+      if (!wanted) stopSelf(startId)
     }
     // START_STICKY would resurrect this with no call behind it after a process death.
     return START_NOT_STICKY

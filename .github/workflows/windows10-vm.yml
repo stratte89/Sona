@@ -1,0 +1,325 @@
+# Windows 10 gate: runs a test payload inside a real Windows 10 22H2 (build 19045).
+#
+# Why a VM: the hosted Windows runners are Windows Server 2022 (build 20348) and 2025
+# (26100). Problems seen in the field on Windows 10 cannot be observed there, so this
+# workflow installs Windows 10 Enterprise Evaluation (Microsoft's free evaluation
+# edition) under KVM on an ordinary Ubuntu runner and runs the payload in it, with an
+# emulated sound card so that the Windows audio engine has a real render endpoint.
+#
+# How it works:
+#   payload (windows-2022)  builds the payload/ directory and uploads it as an artifact.
+#   win10 (ubuntu-24.04)    starts dockur/windows (QEMU + KVM in a container), which
+#                           installs Windows unattended from Microsoft's ISO (pinned by
+#                           SHA-256). At the first logon the guest harness in
+#                           .github/scripts/win10-vm/guest prepares the machine and runs
+#                           the payload; the host waits, collects and decides.
+#
+# The payload contract:
+#   - payload/run.cmd is the entry point. The guest runs it from C:\payload, in the
+#     auto-logon user's interactive desktop session (session 1, explorer running, the
+#     first sign-in animation over), never in session 0. The user is a local
+#     administrator and the payload runs elevated (high integrity), unlike an app a
+#     user starts normally.
+#   - Everything it writes to stdout and stderr (merged, in order) is streamed into the
+#     job log while it runs, printed again in full at the end, and kept as payload.log.
+#   - The job fails if and only if run.cmd exits with a non-zero code, or the guest
+#     never reports an exit code (the job log and summary say which phase was reached:
+#     guest never came up, harness failed, timed out, guest died, guest stopped
+#     responding).
+#   - Files written to %HARNESS_RESULTS% (copied out every 30 s, and at the end) end up
+#     in the win10-results artifact, together with the harness log, the container log,
+#     screenshots (payload start, end) and any crash dumps. %HARNESS_SHARE% is the
+#     runner directory shared with the guest.
+#   - Optional payload/payload.json:
+#       timeout_minutes  how long the payload may run once started (default 20). The
+#                        job's own timeout is derived from it, so long soak payloads
+#                        just declare a longer time (up to 300 minutes).
+#       vcredist         true installs the VC++ 2015-2022 x64 runtime in the guest
+#                        before the payload runs (MSVC-built Rust binaries need it
+#                        unless they are linked with +crt-static). The payload sees
+#                        HARNESS_VCREDIST=installed.
+#   - A payload can ask for a screenshot of the real screen: write
+#     `HARNESS_SCREENSHOT <name>` (letters, digits, . _ -) to COM1; the host saves
+#     <name>.png from QEMU's display into the artifact, then creates
+#     \\host.lan\Data\screens\<name>.done. (A copy made inside Windows misses windows
+#     that DirectComposition draws, WebView2's among them: they come out black or not
+#     at all.)
+#   - Crashes do not hang: Windows Error Reporting is set to show no UI and to write
+#     full dumps (they come back in the artifact, with the Application error events),
+#     and a program that cannot start (a missing DLL) fails instead of showing a dialog.
+#   - The guest has the audio recipe described at QEMU_AUDIO below, Windows' own audio
+#     services (running by default), and the microphone privacy policy set to allow.
+#
+# Long (soak) payloads: declare timeout_minutes; the job timeout follows, and a hosted
+# job may run up to 6 hours, so up to 300 minutes of payload fit. The guest does not
+# sleep or update (dockur's setup turns both off), its output reaches the job log every
+# 10 seconds, and the harness reports on COM1 every 5 minutes, so a silent payload is
+# still seen to be alive.
+#
+# The payloads:
+#   tests (the default)  the desktop crate's library test binary, built on windows-2022
+#                        as windows.yml builds it, and run in the guest as windows.yml
+#                        runs it: the process loopback tests with an output device and
+#                        the crash capture tests (these two decide the result), then the
+#                        rest but echo_windows_test, then the loopback tests again at
+#                        medium integrity, with the token UAC gives an administrator's
+#                        programs; see
+#                        .github/scripts/win10-vm/tests/run.cmd. The binary links the C
+#                        runtime as a DLL, as the hosted gate's does, so the harness
+#                        installs the VC++ runtime (a +crt-static build was also tried,
+#                        and runs without it).
+#   probe                the harness's own smoke test (.github/scripts/win10-vm/probe):
+#                        build, session, audio services and endpoints, a tone, and the
+#                        playing process's live session on the render endpoint.
+#   app                  the real-app smoke test (.github/scripts/win10-vm/app): the
+#                        Windows installer of a release of this repository (a draft
+#                        too), installed silently, the app started, checked alive after
+#                        45 s with a window, started again (single instance), closed,
+#                        ended; then the same at medium integrity.
+# Pick one with the "Run workflow" inputs, or by the branch name (see the plan job).
+# Another payload is another pair of build steps that leave a payload/ directory
+# holding run.cmd; nothing in the win10 job needs to change.
+#
+# Nothing is cached. The ISO comes from Microsoft in 26-111 s over 8 connections, and
+# the install takes 4-5.5 minutes; a cached installed disk (about 10 GB used) would
+# fill the repository's whole 10 GB cache budget, is visible only to the branch that
+# saved it, and would need another way to start the harness than the first logon.
+#
+# It runs only on pushes to ci-vm10* branches and by hand.
+name: Windows 10 VM
+
+on:
+  push:
+    branches: ["ci-vm10*"]
+  workflow_dispatch:
+    inputs:
+      payload:
+        description: What to run in the guest
+        type: choice
+        options: [tests, probe, app]
+        default: tests
+      release:
+        description: "app: the release tag whose installer to test (drafts too; empty: the newest published release)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # dockur/windows 6.06, pinned by digest.
+  DOCKUR_IMAGE: ghcr.io/dockur/windows:6.06@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea
+  # Windows 10 Enterprise Evaluation 22H2, build 19045.2006 (the September 2022 media),
+  # from Microsoft's download server. The same URL and checksum as dockur's own list.
+  WIN10_ISO_URL: https://software-static.download.prss.microsoft.com/dbazure/988969d5-f34g-4e03-ac9d-1f9786c66750/19045.2006.220908-0225.22h2_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso
+  WIN10_ISO_SHA256: ef7312733a9f5d7d51cfa04ac497671995674ca5e1058d5164d6028f0938d668
+  # VC++ 2015-2022 x64 redistributable 14.44.35211.0, from Microsoft (the versioned
+  # location aka.ms/vs/17/release/vc_redist.x64.exe pointed to on 2026-12-05).
+  VCREDIST_URL: https://download.visualstudio.microsoft.com/download/pr/e9604e21-4b79-4096-a4b3-1b63d4b55b4d/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe
+  VCREDIST_SHA256: cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b
+  # From container start to the payload starting: unattended install, first logon,
+  # harness setup. About 5.5 minutes are usual, so a hung install costs at most this.
+  BOOT_TIMEOUT_MINUTES: 20
+
+jobs:
+  # Which payload, from the "Run workflow" inputs or, on a push, the branch name:
+  #   ...-probe          the probe
+  #   ...-app-<tag>      the app smoke test with the installer of release <tag>; dots in
+  #                      the tag may be written as dashes (ci-vm10-app-v0-1-68 tests
+  #                      v0.1.68), since CI branch names here cannot hold dots
+  #   ...-app            the app smoke test with the newest published release
+  #   anything else      the tests; with -repeat<N> anywhere in the name, their crash
+  #                      capture step runs N times in the one boot
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.plan.outputs.kind }}
+      release: ${{ steps.plan.outputs.release }}
+      repeat: ${{ steps.plan.outputs.repeat }}
+    steps:
+      - id: plan
+        env:
+          INPUT_PAYLOAD: ${{ github.event.inputs.payload }}
+          INPUT_RELEASE: ${{ github.event.inputs.release }}
+        run: |
+          kind=$INPUT_PAYLOAD release=$INPUT_RELEASE
+          if [[ -z $kind ]]; then
+            case $GITHUB_REF_NAME in
+              *-probe) kind=probe ;;
+              *-app-*) kind=app release=${GITHUB_REF_NAME##*-app-} ;;
+              *-app) kind=app ;;
+              *) kind=tests ;;
+            esac
+          fi
+          repeat=1
+          if [[ $GITHUB_REF_NAME =~ -repeat([0-9]+) ]]; then repeat=${BASH_REMATCH[1]}; fi
+          echo "payload: $kind${release:+, release $release}, crash tests run $repeat time(s)"
+          echo "kind=$kind" >>"$GITHUB_OUTPUT"
+          echo "release=$release" >>"$GITHUB_OUTPUT"
+          echo "repeat=$repeat" >>"$GITHUB_OUTPUT"
+
+  # The installer for the app smoke test, from a release of this repository. Only this
+  # job may write to the repository: a draft release is visible only with write access.
+  # It runs nothing but the GitHub API.
+  installer:
+    # A static name: a skipped job shows its name expression unevaluated.
+    name: installer
+    needs: plan
+    if: needs.plan.outputs.kind == 'app'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Fetch the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+        run: .github/scripts/win10-vm/app/fetch-installer.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win10-installer
+          path: installer/
+          if-no-files-found: error
+          retention-days: 7
+
+  payload:
+    name: payload (${{ needs.plan.outputs.kind }})
+    needs: [plan, installer]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.installer.result != 'failure' }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      # tests: the desktop crate's library tests (.github/scripts/win10-vm/tests).
+      # probe: the harness's own smoke test (.github/scripts/win10-vm/probe).
+      # app:   the real-app smoke test (.github/scripts/win10-vm/app).
+      KIND: ${{ needs.plan.outputs.kind }}
+      # As in windows.yml.
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    outputs:
+      payload_timeout: ${{ steps.contract.outputs.payload_timeout }}
+      job_timeout: ${{ steps.contract.outputs.job_timeout }}
+      vcredist: ${{ steps.contract.outputs.vcredist }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The tests are built exactly as windows.yml builds them.
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.KIND == 'tests'
+      - uses: Swatinem/rust-cache@v2
+        if: env.KIND == 'tests'
+        with:
+          workspaces: clients/desktop/src-tauri
+          cache-on-failure: true
+      - uses: ilammy/setup-nasm@v1
+        if: env.KIND == 'tests'
+
+      - name: Build the payload (desktop library tests)
+        if: env.KIND == 'tests'
+        shell: pwsh
+        working-directory: clients/desktop/src-tauri
+        run: ../../../.github/scripts/win10-vm/tests/build.ps1 -Out ../../../payload -CrashRepeat ${{ needs.plan.outputs.repeat }}
+
+      - name: Build the payload (harness probe)
+        if: env.KIND == 'probe'
+        shell: pwsh
+        run: .github/scripts/win10-vm/probe/build.ps1 -Out payload
+
+      - name: Fetch the installer
+        if: env.KIND == 'app'
+        uses: actions/download-artifact@v8
+        with:
+          name: win10-installer
+          path: payload
+      - name: Build the payload (app smoke test)
+        if: env.KIND == 'app'
+        shell: pwsh
+        run: .github/scripts/win10-vm/app/build.ps1 -Out payload
+
+      # Reads payload.json, so that the win10 job can size its timeout before it starts.
+      - name: Check the payload contract
+        id: contract
+        shell: pwsh
+        run: |
+          if (-not (Test-Path payload/run.cmd)) { throw 'payload/run.cmd is missing' }
+          $manifest = if (Test-Path payload/payload.json) { Get-Content payload/payload.json -Raw | ConvertFrom-Json } else { $null }
+          $timeout = if ($manifest.timeout_minutes) { [int]$manifest.timeout_minutes } else { 20 }
+          if ($timeout -lt 1 -or $timeout -gt 300) { throw "timeout_minutes must be 1..300, not $timeout" }
+          $vcredist = if ($manifest.vcredist) { 'true' } else { 'false' }
+          # Host setup (disk, downloads) and collection get 20 minutes on top.
+          $job = 20 + [int]$env:BOOT_TIMEOUT_MINUTES + $timeout
+          "payload: timeout $timeout min, vcredist $vcredist; win10 job timeout $job min"
+          "payload_timeout=$timeout" >> $env:GITHUB_OUTPUT
+          "job_timeout=$job" >> $env:GITHUB_OUTPUT
+          "vcredist=$vcredist" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win10-payload
+          path: payload/
+          if-no-files-found: error
+          retention-days: 7
+
+  win10:
+    name: Windows 10 22H2 guest
+    needs: payload
+    # Spelled out: the default would also require the skipped installer job.
+    if: ${{ !cancelled() && needs.payload.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # Derived from the payload's declared timeout. The host script gives up on its own
+    # before this, so that it can still say which phase hung.
+    timeout-minutes: ${{ fromJSON(needs.payload.outputs.job_timeout) }}
+    env:
+      PAYLOAD_TIMEOUT_MINUTES: ${{ needs.payload.outputs.payload_timeout }}
+      VCREDIST: ${{ needs.payload.outputs.vcredist }}
+      GUEST_RAM: 8G
+      GUEST_CPUS: "4"
+      # The guest's sound card: an emulated Intel HDA controller (ICH9) with a codec
+      # that has a speaker output and a microphone input. Windows' inbox HD Audio driver
+      # takes it during setup; "Speakers" and "Microphone (High Definition Audio
+      # Device)" are active at the first logon with nothing else to do. QEMU's "none"
+      # backend consumes the output and feeds the microphone silence, both in real time.
+      # To hear what the guest plays, use instead
+      #   -audiodev wav,id=snd0,path=/storage/guest-audio.wav,out.frequency=48000,out.channels=2,out.format=s16
+      # and the job reports the recording's level and pitch. That backend has no input,
+      # though: the microphone then delivers far less than real time (0.76 s and 0.01 s
+      # per 1.5 s were measured), so do not use it for payloads that capture.
+      QEMU_AUDIO: >-
+        -audiodev none,id=snd0,out.frequency=48000,in.frequency=48000
+        -device ich9-intel-hda,id=sound0
+        -device hda-micro,audiodev=snd0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+
+      - name: Prepare the runner
+        run: .github/scripts/win10-vm/host/prepare.sh
+
+      - name: Fetch the payload
+        uses: actions/download-artifact@v8
+        with:
+          name: win10-payload
+          path: ${{ env.WORK }}/shared/payload
+
+      - name: Fetch Windows 10 (and the VC++ runtime if asked for)
+        run: .github/scripts/win10-vm/host/fetch.sh
+
+      - name: Boot Windows 10 and run the payload
+        run: .github/scripts/win10-vm/host/run-vm.sh
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: win10-results
+          path: ${{ env.WORK }}/results/
+          if-no-files-found: warn
+          retention-days: 14

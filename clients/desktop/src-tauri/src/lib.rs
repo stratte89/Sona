@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use client_core::devicekey::DeviceKeyProvider;
 use client_core::multidevice::{
-    self, self_sync_jitter_secs, LinkRequest, RevocationCheck, RosterAudit,
+    self, self_sync_jitter_secs, FanRoutes, LinkRequest, RevocationCheck, RosterAudit,
 };
 use client_core::{
     contact_for, identity_hash_for, Client, Contact, ContactOutcome, DeliveryStatus, Direction,
@@ -42,16 +42,23 @@ mod aec;
 #[cfg(target_os = "android")]
 mod android_media;
 mod attr_heal;
+#[cfg(test)]
+mod attr_heal_tests;
 mod audio;
 mod bio;
 mod call;
+mod callwin;
 mod cmd;
+// Crash capture, kept on this machine (desktop; only `crumb!` and stubs on Android).
+mod crash;
+mod delivery_link;
 mod delivery_service;
 mod diag;
 pub(crate) mod engine;
 mod hw_attest;
-// Hardware H.264 encoding, desktop only: Android already encodes on the device's media
-// block, through MediaCodec inside the Kotlin bridge.
+// Hardware H.264 encoding, desktop only. Android has none: its camera and screen frames
+// go to the engine's software encoder.
+mod chat_outbox;
 #[cfg(not(target_os = "android"))]
 mod hwenc;
 #[cfg(target_os = "android")]
@@ -59,12 +66,15 @@ mod jni_entry;
 mod media_shell;
 mod notif;
 pub(crate) mod notifier;
+mod opened;
 mod outbox;
 mod privfile;
 mod push;
 mod runtime;
 mod state;
 mod telecom;
+#[cfg(test)]
+mod test_device;
 mod update;
 mod views;
 pub(crate) use attr_heal::*;
@@ -73,6 +83,7 @@ pub(crate) use call::capsule::*;
 pub(crate) use call::capsule_apply::*;
 pub(crate) use call::capsule_send::*;
 pub(crate) use call::claim::*;
+pub(crate) use call::clock::{log_call_end, log_group_call_end, CallClock};
 pub(crate) use call::cmd::*;
 pub(crate) use call::engine::*;
 pub(crate) use call::group::*;
@@ -89,22 +100,24 @@ pub(crate) use call::store_locked::*;
 #[cfg_attr(not(target_os = "android"), allow(unused_imports))]
 pub(crate) use call::system::*;
 pub(crate) use call::unlock::*;
+pub(crate) use chat_outbox::*;
 pub(crate) use cmd::chat::*;
 pub(crate) use cmd::files::*;
 pub(crate) use cmd::groups::*;
 pub(crate) use cmd::security::*;
 pub(crate) use cmd::setup::*;
+pub(crate) use cmd::unlock_steps::detect_capabilities;
 pub(crate) use notif::*;
 pub(crate) use outbox::*;
 pub(crate) use push::*;
 pub(crate) use runtime::*;
 pub(crate) use state::{
-    detect_capabilities, device_key, device_key_or_create, eng, AppState, BufferedClaim,
-    CallBindings, CallCtl, GroupCallCtl, GroupCoordinator, GroupRingDeadline, OutgoingSetup,
-    PendingClaim, PendingGroupClaim, PendingGroupOffer, PendingOffer, PendingReconnect,
-    PendingUnlock, Prefs, RelayConfig, Session, LEG_REOFFER_DELAY_MS, MAX_BUFFERED_CLAIMS,
+    device_key, device_key_or_create, eng, AppState, BufferedClaim, CallBindings, CallCtl,
+    GroupCallCtl, GroupCoordinator, GroupRingDeadline, OutgoingSetup, PendingClaim,
+    PendingGroupClaim, PendingGroupOffer, PendingOffer, PendingReconnect, PendingUnlock, Prefs,
+    RelayConfig, Resuming, Session, LEG_REOFFER_DELAY_MS, MAX_BUFFERED_CLAIMS,
     MAX_GROUP_CALL_MEMBERS, MAX_LEG_REOFFERS, MAX_PIN_ATTEMPTS, PRESENCE_WINDOW_SECS,
-    RECONNECT_GRACE_MS, RECONNECT_WINDOW_SECS, UNLOCK_TO_ANSWER_SECS,
+    RECONNECT_GRACE_MS, UNLOCK_TO_ANSWER_SECS,
 };
 pub(crate) use views::*;
 
@@ -329,16 +342,16 @@ async fn attachment_ref(
 // Voice calls. V2 offer/claim/winner/terminal signaling rides the ratchet; media is the
 // client-core engine over the relay's blind rooms; audio is cpal (audio.rs). Design
 // rationale lives in client-core/src/call.rs and crates/server/src/call.rs.
+// How long an unanswered ring lasts: `client_core::callstate::CALL_RING_TIMEOUT_SECS`, from
+// the offer's own `ring_expires_at` on both ends (the caller's side: `call::ring_out`).
 // ---------------------------------------------------------------------------------------
-
-/// How long an unanswered ring lasts, both directions.
-const RING_TIMEOUT_SECS: u64 = client_core::callstate::CALL_RING_TIMEOUT_SECS;
 
 // ---------------------------------------------------------------------------------------
 // Group calls. A full mesh of the 1:1 blind pair rooms — one room + one fresh key per
 // participant pair, tickets only ever inside that pair's ratchet session. The relay is
-// untouched and cannot tell a group-call leg from a 1:1 voice call. Voice-only by
-// design (mesh upload scales with group size); rationale in client-core/src/groupcall.rs.
+// untouched and cannot tell a group-call leg from a 1:1 voice call while nobody shares.
+// Voice, plus screen shares with group sharing on (`call::group_media`); no camera (mesh
+// upload scales with group size); rationale in client-core/src/groupcall.rs.
 // ---------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------
@@ -485,6 +498,13 @@ pub(crate) fn redirect_stdio_to_logcat() {
 pub fn run() {
     #[cfg(target_os = "android")]
     redirect_stdio_to_logcat();
+    let context = tauri::generate_context!();
+    // First, so the rest of startup — window, webview, plugins — is covered.
+    #[cfg(not(target_os = "android"))]
+    crash::start(
+        &context.config().identifier,
+        &context.package_info().version,
+    );
     let builder = tauri::Builder::default();
     // Single-instance guard (desktop only — Android has one activity by construction).
     // MUST be the first plugin registered. A second launch never spins up a rival
@@ -493,18 +513,43 @@ pub fn run() {
     // app they already had open.
     #[cfg(not(target_os = "android"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(w) = app.webview_windows().values().next() {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
-        }
+        callwin::show_main(app) // the main window, whatever else is open (a call's own)
     }));
+    // The window only ever shows the app's own page (see `cmd::filedrop::is_app_url`):
+    // a file or link dragged onto it must never be *loaded* in place of the app.
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry>::new("stay-on-app")
+            .on_navigation(|_webview, url| {
+                let ours = cmd::filedrop::is_app_url(url);
+                if !ours {
+                    crate::diag!(
+                        "[nav] refused a navigation away from the app ({})",
+                        url.scheme()
+                    );
+                }
+                ours
+            })
+            .build(),
+    );
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
+        .manage(cmd::filedrop::DropGrants::default())
         .on_window_event(|window, event| {
+            // A call's own window, and fullscreen (`callwin`): handled there first.
+            #[cfg(desktop)]
+            if callwin::on_window_event(window, event) {
+                return;
+            }
             match event {
+                // A file was dropped on the window. The toolkit — not the page — says
+                // which paths, and those are the only ones `dropped_file` will read.
+                #[cfg(not(target_os = "android"))]
+                tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                    window.state::<cmd::filedrop::DropGrants>().grant(paths);
+                }
                 // Desktop-authoritative focus. On Android the activity lifecycle
                 // (`nativeActivityState`) is authoritative instead — tao's Focused
                 // events stop arriving once the activity dies.
@@ -561,15 +606,9 @@ pub fn run() {
             // Desktop tray: the way back in after close-to-tray, and the real quit.
             #[cfg(not(target_os = "android"))]
             {
+                use callwin::show_main;
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-                fn show_main(app: &tauri::AppHandle) {
-                    if let Some(w) = app.webview_windows().values().next() {
-                        let _ = w.show();
-                        let _ = w.unminimize();
-                        let _ = w.set_focus();
-                    }
-                }
                 let open = MenuItem::with_id(app, "open", "Open Sona", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Sona", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -614,6 +653,8 @@ pub fn run() {
             update::update_check,
             update::update_install,
             update::update_open_install_settings,
+            crash::crash_reports,
+            crash::crash_notice,
             cmd::setup::app_status,
             cmd::setup::password_strength,
             cmd::setup::fetch_kt_pubkey,
@@ -654,8 +695,8 @@ pub fn run() {
             cmd::requests::mark_requests_seen,
             cmd::requests::msg_request_prefs,
             cmd::requests::set_msg_request_prefs,
-            cmd::chat::react,
-            cmd::chat::react_group,
+            cmd::reactions::react,
+            cmd::reactions::react_group,
             cmd::chat::set_typing,
             cmd::chat::set_group_typing,
             cmd::security::privacy_prefs,
@@ -666,6 +707,7 @@ pub fn run() {
             call::cmd::call_set_route,
             call::cmd::call_tone,
             call::cmd::call_set_noise_suppression,
+            call::cmd::call_set_echo_cancellation,
             call::cmd::call_media_devices,
             call::cmd::call_set_media_device,
             call::cmd::screen_sources,
@@ -749,6 +791,7 @@ pub fn run() {
             cmd::delivery::up_select,
             cmd::delivery::up_clear,
             cmd::files::clipboard_image,
+            cmd::filedrop::dropped_file,
             cmd::delivery::app_background,
             call::cmd::call_status,
             call::unlock::answer_with_app_credential,
@@ -757,26 +800,43 @@ pub fn run() {
             call::cmd::call_decline,
             call::cmd::call_hangup,
             call::cmd::call_set_muted,
-            call::cmd::call_set_camera,
-            call::cmd::call_set_screen,
-            call::cmd::call_set_screen_audio,
+            call::capture::call_set_camera,
+            call::capture::call_set_screen,
+            call::share_audio::call_set_screen_audio,
+            call::share_audio::call_share_apps,
+            call::share_audio::call_set_share_apps,
             call::volume::call_voice_volume,
             call::volume::call_set_voice_gain,
             call::volume::call_set_voice_muted,
             call::volume::call_share_volume,
             call::volume::call_set_share_gain,
+            call::volume::call_share_buffer,
+            call::volume::call_set_share_buffer,
             call::volume::call_set_share_muted,
-            call::cmd::call_media_channel,
-            call::cmd::call_frame_ack,
+            call::frame_cmd::call_media_channel,
+            call::frame_cmd::call_frame_ack,
+            call::frame_cmd::call_tile_room,
+            callwin::call_popout,
+            callwin::call_popin,
+            callwin::call_window_state,
+            callwin::call_window_note,
+            callwin::call_window_ready,
+            callwin::call_window_fullscreen,
+            callwin::call_window_reset,
             call::group::group_call_start,
             call::group::group_call_accept,
             call::group_end::group_call_decline,
             call::group_end::group_call_hangup,
             call::group_end::group_call_set_muted,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running Sona")
         .run(|_app, _event| {
+            // Desktop: tray Quit, an update's hand-off, Windows ending the session.
+            #[cfg(not(target_os = "android"))]
+            if let tauri::RunEvent::Exit = &_event {
+                crash::ending_cleanly();
+            }
             // E-16. **Android must never run `exit()`'s finalizers.**
             //
             // Destroying the activity (a swipe out of recents, or the system reclaiming it)

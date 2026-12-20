@@ -91,6 +91,8 @@ impl Client {
             req = req.header("x-sona-invite", code);
         }
         let resp = req.send().await?;
+        // Our binding may have changed: nothing resolved before stands in for a fetch.
+        self.forget_reused_routes();
         ensure_ok(resp).await
     }
 
@@ -140,6 +142,7 @@ impl Client {
             .json(&json!({ "entry": release, "one_time_keys": [] }))
             .send()
             .await?;
+        self.forget_reused_routes();
         ensure_ok(resp).await
     }
 
@@ -191,9 +194,24 @@ impl Client {
     /// the caller should re-seal the vault afterward if any keys were added.
     pub async fn replenish_own_keys(&self, account: &mut Account, target: usize) -> Result<usize> {
         let hash = account.identity_hash().as_str().to_string();
+        let need = self.one_time_key_need(&hash, target).await?;
+        if need == 0 {
+            return Ok(0);
+        }
+        let upload = Self::sign_one_time_keys(account, &hash, need);
+        self.upload_one_time_keys(&upload).await?;
+        Ok(need)
+    }
+
+    /// How many one-time keys `mailbox` should get: `0` when the relay says its stock is
+    /// `plenty`, else a whole batch of at least `target`. The first third of a top-up
+    /// ([`replenish_own_keys`](Self::replenish_own_keys)), split out so a caller can hold
+    /// its account only for the part that needs it ([`sign_one_time_keys`]
+    /// (Self::sign_one_time_keys)) and not across the network.
+    pub async fn one_time_key_need(&self, mailbox: &str, target: usize) -> Result<usize> {
         let status: Value = self
             .http
-            .get(format!("{}/v1/keys/count/{hash}", self.base_url))
+            .get(format!("{}/v1/keys/count/{mailbox}", self.base_url))
             .send()
             .await?
             .error_for_status()?
@@ -211,22 +229,40 @@ impl Client {
         }
         // Top up past the relay's watermark, not merely to `target` — a target at or
         // below the watermark would leave the level "low" and re-upload on every cycle.
-        let need = target.max(status["low_watermark"].as_u64().unwrap_or(0) as usize + 1);
-        let keys = account.ratchet().generate_one_time_keys(need);
-        let msg = protocol_types::one_time_keys_signing_message(&hash, &keys);
+        Ok(target.max(status["low_watermark"].as_u64().unwrap_or(0) as usize + 1))
+    }
+
+    /// Mint `count` one-time keys and sign them for `mailbox` — no network. This advances
+    /// the account: seal the vault before the upload, so no key the relay hands out can be
+    /// one the vault never kept. Send a batch **once**: an upload whose answer was lost may
+    /// have landed, and the relay adds a key of a batch sent again even after it has handed
+    /// that key out (it dedups only against the keys it still holds) — two peers would get
+    /// one key, and the second one's first message would not open. After a failed upload,
+    /// ask the stock again ([`one_time_key_need`](Self::one_time_key_need)) and mint afresh.
+    pub fn sign_one_time_keys(account: &mut Account, mailbox: &str, count: usize) -> OneTimeKeys {
+        let keys = account.ratchet().generate_one_time_keys(count);
+        let msg = protocol_types::one_time_keys_signing_message(mailbox, &keys);
         let signature = account.ratchet_ref().sign(&msg);
+        OneTimeKeys {
+            mailbox: mailbox.to_string(),
+            keys,
+            signature,
+        }
+    }
+
+    /// Publish a batch from [`sign_one_time_keys`](Self::sign_one_time_keys).
+    pub async fn upload_one_time_keys(&self, batch: &OneTimeKeys) -> Result<()> {
         let resp = self
             .http
             .post(format!("{}/v1/onetimekeys", self.base_url))
             .json(&json!({
-                "identity_hash": hash,
-                "one_time_keys": keys,
-                "signature": signature,
+                "identity_hash": batch.mailbox,
+                "one_time_keys": batch.keys,
+                "signature": batch.signature,
             }))
             .send()
             .await?;
-        ensure_ok(resp).await?;
-        Ok(need)
+        ensure_ok(resp).await
     }
 
     /// Fetch a single-use auth nonce for our own mailbox.
@@ -266,20 +302,58 @@ impl Client {
         hash: &str,
         endpoint: &str,
     ) -> Result<()> {
-        let nonce = self.fetch_nonce(hash).await?;
-        let msg = protocol_types::push_register_signing_message(hash, endpoint, &nonce);
-        let signature = account.ratchet_ref().sign(&msg);
-        let resp = self
-            .http
-            .post(format!("{}/v1/push/register", self.base_url))
-            .json(&json!({
-                "hash": hash,
-                "endpoint": endpoint,
-                "nonce": nonce,
-                "signature": signature,
-            }))
-            .send()
-            .await?;
+        let nonce = self.push_nonce(hash).await?;
+        let signature = Self::sign_push(account, hash, Some(endpoint), &nonce);
+        self.post_push(hash, Some(endpoint), &nonce, &signature)
+            .await
+    }
+
+    /// The single-use challenge a push (un)registration of `hash` signs — the first part
+    /// of [`register_push_as`](Self::register_push_as), split out (with [`sign_push`]
+    /// (Self::sign_push) and [`post_push`](Self::post_push)) so a caller can hold its account
+    /// only to sign, not across the network.
+    pub async fn push_nonce(&self, hash: &str) -> Result<String> {
+        self.fetch_nonce(hash).await
+    }
+
+    /// Sign a push registration of `endpoint` for `hash` — or, with `None`, its removal.
+    pub fn sign_push(account: &Account, hash: &str, endpoint: Option<&str>, nonce: &str) -> String {
+        let msg = match endpoint {
+            Some(endpoint) => protocol_types::push_register_signing_message(hash, endpoint, nonce),
+            None => protocol_types::push_unregister_signing_message(hash, nonce),
+        };
+        account.ratchet_ref().sign(&msg)
+    }
+
+    /// Post a push (un)registration signed by [`sign_push`](Self::sign_push).
+    pub async fn post_push(
+        &self,
+        hash: &str,
+        endpoint: Option<&str>,
+        nonce: &str,
+        signature: &str,
+    ) -> Result<()> {
+        let resp = match endpoint {
+            Some(endpoint) => self
+                .http
+                .post(format!("{}/v1/push/register", self.base_url))
+                .json(&json!({
+                    "hash": hash,
+                    "endpoint": endpoint,
+                    "nonce": nonce,
+                    "signature": signature,
+                })),
+            None => self
+                .http
+                .post(format!("{}/v1/push/unregister", self.base_url))
+                .json(&json!({
+                    "hash": hash,
+                    "nonce": nonce,
+                    "signature": signature,
+                })),
+        }
+        .send()
+        .await?;
         ensure_ok(resp).await
     }
 
@@ -292,19 +366,8 @@ impl Client {
     /// Like [`unregister_push`](Self::unregister_push), for an explicit mailbox hash
     /// (a linked device's device mailbox — see [`register_push_as`](Self::register_push_as)).
     pub async fn unregister_push_as(&self, account: &Account, hash: &str) -> Result<()> {
-        let nonce = self.fetch_nonce(hash).await?;
-        let msg = protocol_types::push_unregister_signing_message(hash, &nonce);
-        let signature = account.ratchet_ref().sign(&msg);
-        let resp = self
-            .http
-            .post(format!("{}/v1/push/unregister", self.base_url))
-            .json(&json!({
-                "hash": hash,
-                "nonce": nonce,
-                "signature": signature,
-            }))
-            .send()
-            .await?;
-        ensure_ok(resp).await
+        let nonce = self.push_nonce(hash).await?;
+        let signature = Self::sign_push(account, hash, None, &nonce);
+        self.post_push(hash, None, &nonce, &signature).await
     }
 }

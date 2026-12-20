@@ -19,6 +19,7 @@ pub mod db;
 pub mod http;
 pub mod push;
 pub mod quic;
+pub mod reqlog;
 pub mod state;
 pub mod store;
 

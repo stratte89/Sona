@@ -58,7 +58,7 @@ Sona's answer isn't a legal argument. It's the same structure as everything abov
   messages and no counterparty to serve an order to.
 - **Nothing to hand over.** The relay stores ciphertext, one-way recipient hashes and
   padded cells. A scanning order against it has nothing to scan.
-- **A scanner can't be added quietly.** Every crate is AGPL-3.0-or-later and the whole
+- **A scanner can't be added quietly.** Every crate is GPL-3.0-or-later and the whole
   source is here. [Reproducible builds](docs/REPRODUCIBLE_BUILDS.md) let anyone check
   that the binary they run is the source they read — so a build with a scanner in it is
   a *different* build, and provably so.
@@ -77,9 +77,18 @@ Android** from one Rust codebase:
 requests (strangers knock first), edits, reactions, pins, replies, @mentions,
 forwarding, voice notes, media galleries, GIFs via a privacy proxy, global search.
 **Calls** — voice, video, and screen share (with system audio) over blind relay rooms
-(WebSocket + QUIC); a Signal-style call screen that collapses into a bubble; hardware
-H.264 encoding where the GPU has it and can prove it works; group calls as a mesh the
-relay can't tell from 1:1 calls. A **locked** Android phone still rings, answers and
+(WebSocket + QUIC); in a 1:1 call both people can share their screens at once, and every
+stream is a tile you click to watch, with the rest as thumbnails; a Signal-style call
+screen that collapses into a bubble, and on the desktop pops out into a window of its own
+(resize it, move it to another screen, go truly fullscreen) while you keep chatting in the
+main one; hardware H.264 encoding where the GPU has it and
+can prove it works; video that follows what
+the link can carry — steered by how late the *voice* arrives, so a slow or hiccuping
+connection gets a smaller picture rather than a late one or broken speech; group calls
+of up to 8 as a mesh the relay can't tell from 1:1 calls while nobody shares, with
+screen sharing — several shares at once, each sent in full only to whoever has it on
+their stage and as a small thumbnail to the rest, and "Join call" to get back into one
+that is running. A **locked** Android phone still rings, answers and
 declines — through a call-control layer with its own scoped identity, so a device can
 screen a call without ever opening the vault.
 **Multi-device** — Signal-style linking with QR + hardware attestation, KT-published
@@ -91,6 +100,9 @@ tells you honestly when a mode isn't actually available.
 **Hardening** — StrongBox keystore, ARM MTE, screen-capture blocking, reproducible
 builds, fuzzed parsers, relay access tiers up to a stealth mode that plays dead
 without a token.
+
+Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`) (see
+[GROUPS.md](docs/GROUPS.md#screen-sharing-in-group-calls)).
 
 ## Built on things already broken by experts
 

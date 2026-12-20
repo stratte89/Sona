@@ -105,7 +105,7 @@ pub async fn search_messages(
                     title: title.clone(),
                     msg_id: m.msg_id.clone(),
                     snippet,
-                    sent_at: m.sent_at,
+                    sent_at: m.shown_at(),
                     mine: matches!(m.direction, Direction::Outgoing),
                     sender: None,
                     attachment: m.attachment.is_some(),
@@ -125,7 +125,7 @@ pub async fn search_messages(
                 title: "Note to self".to_string(),
                 msg_id: m.msg_id.clone(),
                 snippet,
-                sent_at: m.sent_at,
+                sent_at: m.shown_at(),
                 mine: true,
                 sender: None,
                 attachment: m.attachment.is_some(),
@@ -153,7 +153,7 @@ pub async fn search_messages(
                     title: g.name.clone(),
                     msg_id: m.msg_id.clone(),
                     snippet,
-                    sent_at: m.sent_at,
+                    sent_at: m.shown_at(),
                     mine,
                     sender: (!mine)
                         .then(|| {

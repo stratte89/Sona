@@ -85,6 +85,15 @@ pub struct PreparedMessage {
     pub sent_at: u64,
 }
 
+/// A batch of fresh one-time keys signed for one mailbox ([`Client::sign_one_time_keys`]):
+/// minted under the account, uploaded without it ([`Client::upload_one_time_keys`]).
+#[derive(Debug, Clone)]
+pub struct OneTimeKeys {
+    pub mailbox: String,
+    pub keys: Vec<String>,
+    pub signature: String,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct KtProofResponse {
     pub(crate) entry: KtEntry,

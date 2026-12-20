@@ -15,9 +15,12 @@
 //! * **Latency: one relay hop**, identical to a 1:1 call. Audio is encoded **once** per
 //!   20 ms tick and sealed per leg (an XChaCha seal is ~µs; the Opus encode dominates).
 //! * **Cost is client upload**: N-1 constant-rate voice streams (~112 kb/s each with
-//!   padding). Fine for voice at the group sizes Sona targets; this is why group calls
-//!   are voice-only (video mesh would multiply megabit streams — if group video ever
-//!   lands it needs an SFU design, not this module).
+//!   padding). Fine for voice at the group sizes Sona targets. This module is the
+//!   voice-only engine (group screen sharing off, and the engine an older member runs);
+//!   screen shares in a group call are the group media engine's (`media::group`), still
+//!   over this mesh: each share encoded once, sent in full only to the members who have
+//!   it on their stage and as a ~1 fps thumbnail to the rest. No camera: a camera mesh
+//!   would multiply megabit streams by every member.
 //! * **Membership changes are free.** A joiner mints/receives fresh pair tickets; a
 //!   leaver's legs simply die. No shared group key to rotate, so there is nothing a
 //!   removed member can keep decrypting.
@@ -36,9 +39,19 @@ use crate::call::{
 };
 use crate::{ClientError, Result};
 
-/// Max buffered playout frames per leg (60 ms): enough to ride out scheduling jitter,
-/// small enough that a slow leg can't build audible lag before frames are dropped.
-const JITTER_FRAMES: usize = 3;
+/// Max buffered playout frames per leg (200 ms): enough to ride out a real network
+/// hiccup, small enough that a slow leg can't build audible lag before frames are
+/// dropped. Was 60 ms, which is under one round of ordinary internet jitter — the leg
+/// ran dry, and a leg that runs dry contributes silence to the mix.
+const JITTER_FRAMES: usize = 10;
+
+/// Frames a leg must hold before it is mixed at all, and again after it runs dry (60 ms).
+///
+/// Without a cushion a leg alternates one-frame-then-nothing forever: the mix pops
+/// everything it has on the tick it arrives, finds nothing on the next, and the peer is
+/// heard as a chop on every syllable. The same cushion the 1:1 shells keep in front of
+/// the sound card, applied where the group mix does its own popping.
+const JITTER_PREFILL: usize = 3;
 
 /// One pair leg handed to the engine: an already-joined room plus the pair's ticket
 /// material. `caller` = we minted the ticket (we are the pair's owner) and picks the
@@ -73,9 +86,16 @@ struct LegState {
     out_tx: UnboundedSender<Vec<u8>>,
     /// Decoded frames awaiting playout (jitter queue, capped at [`JITTER_FRAMES`]).
     playout: std::collections::VecDeque<[i16; SAMPLES_PER_FRAME]>,
+    /// Whether this leg's queue has built its [`JITTER_PREFILL`] cushion. False until it
+    /// has, and again from the moment it runs dry.
+    playing: bool,
     /// The peer's socket is in the room (stream only then — same rule as 1:1).
     peer_here: bool,
     connected_reported: bool,
+    /// When this leg's last voice frame opened. A leg that has been heard and then hears
+    /// nothing for [`crate::media::PEER_SILENCE_DROP`] is dead, as in a 1:1 call: muted
+    /// members still send encoded silence on every leg.
+    heard_at: Option<tokio::time::Instant>,
 }
 
 /// Drive one leg's socket: forward sealed frames out, room events in. Owns the
@@ -170,8 +190,11 @@ pub async fn run_group_call(
     let mut playout = [0i16; SAMPLES_PER_FRAME];
     let mut decode_buf = [0i16; SAMPLES_PER_FRAME];
 
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Absolute-deadline send clock, as in 1:1 — and it matters more here, not less: one
+    // slipped cadence chops every leg of the mesh at once. See [`crate::call::VoicePacer`].
+    let mut pacer = crate::call::VoicePacer::new();
+    // The last tick read the microphone (some leg's peer was here, and we were not muted).
+    let mut reading_mic = false;
 
     loop {
         tokio::select! {
@@ -179,6 +202,20 @@ pub async fn run_group_call(
 
             leg = legs_rx.recv(), if legs_open => match leg {
                 Some(leg) => {
+                    // A newer room for a peer this engine already has a leg to: the pair is
+                    // moving (the shell moves a pair only while its peer has never been
+                    // heard on the current room — `group_legs`, `group_recover`). The old
+                    // leg goes, its socket with it, and no `PeerLeft`: the pair is not
+                    // gone, it moved. A leg the peer has been heard on stays, and the
+                    // newcomer is dropped: the pair works where it is.
+                    if let Some((&old, current)) =
+                        legs.iter().find(|(_, l)| l.peer_key == leg.peer_key)
+                    {
+                        if current.heard_at.is_some() {
+                            continue;
+                        }
+                        legs.remove(&old);
+                    }
                     let keys = CallKeys::derive(&leg.key_b64, leg.caller)?;
                     let decoder = codec::Decoder::mono(SAMPLE_RATE).map_err(ClientError::Crypto)?;
                     let (out_tx, out_rx) = unbounded_channel();
@@ -191,8 +228,10 @@ pub async fn run_group_call(
                         decoder,
                         out_tx,
                         playout: std::collections::VecDeque::new(),
+                        playing: false,
                         peer_here: false,
                         connected_reported: false,
+                        heard_at: None,
                     });
                 }
                 None => legs_open = false, // shell dropped the sender; call runs on
@@ -207,6 +246,7 @@ pub async fn run_group_call(
                         // Bad frames are dropped, never fatal: the relay is untrusted
                         // and must not be able to kill a call by injecting garbage.
                         if let Ok(opus_bytes) = leg.keys.open_frame(&wire) {
+                            leg.heard_at = Some(tokio::time::Instant::now());
                             if leg.decoder.decode(&opus_bytes, &mut decode_buf).is_ok() {
                                 if !leg.connected_reported {
                                     leg.connected_reported = true;
@@ -228,12 +268,43 @@ pub async fn run_group_call(
                 }
             }
 
-            _ = tick.tick() => {
+            slot = pacer.tick() => {
+                // ── Legs whose path died silently: gone, as if the relay had said so (the
+                //    shell's owner re-offers a fresh room for a leg that drops). Dropping one
+                //    closes its socket. ──
+                let silent: Vec<u64> = legs
+                    .iter()
+                    .filter(|(_, l)| {
+                        l.heard_at
+                            .is_some_and(|at| at.elapsed() >= crate::media::PEER_SILENCE_DROP)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in silent {
+                    if let Some(leg) = legs.remove(&id) {
+                        crate::media::note_process_wide(format!(
+                            "group leg to {} let go: nothing heard from the peer for {} s",
+                            leg.peer_key.get(..8).unwrap_or(&leg.peer_key),
+                            crate::media::PEER_SILENCE_DROP.as_secs()
+                        ));
+                        let _ = events.send(GroupCallEvent::PeerLeft { peer_key: leg.peer_key });
+                    }
+                }
                 // ── Capture → encode once → seal per live leg. ──
-                if legs.values().any(|l| l.peer_here) {
-                    if muted.load(std::sync::atomic::Ordering::Relaxed)
-                        || !audio.read_frame(&mut capture)
-                    {
+                let here = legs.values().any(|l| l.peer_here);
+                let is_muted = muted.load(std::sync::atomic::Ordering::Relaxed);
+                let was_reading = std::mem::replace(&mut reading_mic, here && !is_muted);
+                if here {
+                    // Queued from before the gap the resync just closed (a starved task), or
+                    // while the microphone was not read — nobody here (the ring before the
+                    // first answer; every leg dropped) or muted, while the shell's capture ran
+                    // on: latency, not audio. This loop ticks throughout (it mixes), so no
+                    // resync comes to trim it, and read a frame a tick the ring stays full
+                    // for the rest of the call (as in `media::group::engine`).
+                    if slot.resync || (!is_muted && !was_reading) {
+                        audio.drop_stale_capture();
+                    }
+                    if is_muted || !audio.read_frame(&mut capture) {
                         capture = [0i16; SAMPLES_PER_FRAME];
                     }
                     let n = enc.encode(&capture, &mut opus_buf).map_err(ClientError::Crypto)?;
@@ -247,6 +318,15 @@ pub async fn run_group_call(
                 let mut mix = [0i32; SAMPLES_PER_FRAME];
                 let mut any = false;
                 for leg in legs.values_mut() {
+                    if !leg.playing {
+                        leg.playing = leg.playout.len() >= JITTER_PREFILL;
+                    }
+                    if !leg.playing {
+                        continue; // still building its cushion — silence, briefly, once
+                    }
+                    if leg.playout.is_empty() {
+                        leg.playing = false; // ran dry: re-cushion rather than stutter
+                    }
                     if let Some(mut frame) = leg.playout.pop_front() {
                         // Per-peer volume *before* the sum, which is the only place it
                         // can go: once legs are mixed there is no separating them again.

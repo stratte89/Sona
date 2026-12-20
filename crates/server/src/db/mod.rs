@@ -69,6 +69,10 @@ use crate::state::DirectoryEntry;
 /// Upgrade-only: rewrites a pre-blind-index database in place on first open. Everything
 /// it touches is the *old* schema, so it is kept out of this file.
 mod migrate;
+/// The message queue's writer: queue commits off the relay's global lock.
+pub(crate) mod queue;
+#[cfg(test)]
+mod queue_tests;
 #[cfg(test)]
 mod tests;
 
@@ -96,25 +100,99 @@ const IDX_CALL_KEY: &str = "call_keys";
 
 pub struct Db {
     conn: Mutex<Connection>,
+    keys: Keys,
+    /// Where the file is, for the message-queue writer's own connection.
+    path: String,
+    /// `QUEUE_SYNC=normal`: message-queue writes commit without waiting for the disk
+    /// ([`Db::queue_write`]). Off (the default): every write waits, as through 0.1.70.
+    queue_normal: bool,
+    /// The message queue's writer ([`queue`]): its own connection on its own thread, so a
+    /// queued message's commit is not made under the relay's global lock. `None` until
+    /// [`Db::start_queue_writer`] (tests that drive a bare `Db`, and a relay whose second
+    /// connection would not open): queue writes are then made inline, as through 0.1.71.
+    queue: Option<queue::Writer>,
+    /// Bytes of attachment uploads handed to the writer and not yet committed, counted
+    /// into [`Db::storage_bytes`] so the storage ceiling holds while they are in flight.
+    uploading: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The two secrets every sealed row and blind index is made with. Cloned into the queue
+/// writer's thread, which seals and indexes the rows it writes itself.
+#[derive(Clone)]
+pub(crate) struct Keys {
     cipher: XChaCha20Poly1305,
     index_key: [u8; 32],
 }
 
 impl Db {
+    /// The connection, timed for the request log (`crate::reqlog`) when it is on.
+    pub(crate) fn conn(&self) -> crate::reqlog::Timed<'_, Connection> {
+        crate::reqlog::lock(&self.conn, crate::reqlog::Kind::Db)
+    }
+
+    /// A message-queue write made on the main connection: as any other write by default;
+    /// committed without waiting for the disk when the operator chose `QUEUE_SYNC=normal`
+    /// ([`Db::with_queue_sync_normal`]).
+    ///
+    /// Since the queue has its own writer ([`queue`]) this is the path for a `Db` whose
+    /// writer is not running (tests that drive a bare `Db`, a writer that did not start or
+    /// stopped) — where the write is made under the relay's global state lock, as through
+    /// 0.1.71. With `NORMAL` (SQLite's recommendation for WAL) a commit is written to the
+    /// log and synced at the next checkpoint or the next `FULL` commit: never corrupt,
+    /// durable across a crash or restart of the relay; an OS crash or power cut can lose
+    /// the queue writes since the last sync (seconds of them) — messages their senders
+    /// were told the relay had (docs/DEPLOYMENT.md "Backups"). Every other write — the KT
+    /// log above all, whose served tree heads must never roll back, and the directory's
+    /// one-time keys — keeps `FULL`; the connection is put back straight after.
+    fn queue_write<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let conn = self.conn();
+        if !self.queue_normal {
+            return f(&conn);
+        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        let out = f(&conn);
+        // Back before anything else can use the connection: a failure here must not leave
+        // the KT log's writes unsynced.
+        let back = conn.execute_batch("PRAGMA synchronous=FULL;");
+        let out = out?;
+        back?;
+        Ok(out)
+    }
+
+    /// Commit message-queue writes without waiting for the disk (`QUEUE_SYNC=normal`; see
+    /// [`Db::queue_write`] for what it buys and what it costs).
+    pub fn with_queue_sync_normal(mut self, on: bool) -> Self {
+        self.queue_normal = on;
+        self
+    }
+
     /// Open (creating if absent) the database at `path`, using `storage_key` (32 bytes,
     /// held off-disk) to encrypt stored blobs and to key the blind index over every
     /// mailbox-hash column. An older, plaintext-hash database is migrated in place.
     pub fn open(path: &str, storage_key: &[u8; 32]) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // The queue writer has a connection of its own ([`queue`]): a write here may find
+        // the file's write lock taken by its commit, and must wait for it rather than fail
+        // (SQLite's default is to fail at once, and the callers' errors are not retried).
+        conn.busy_timeout(queue::BUSY_TIMEOUT)?;
         let mut index_key = [0u8; 32];
         Hkdf::<Sha256>::new(None, storage_key)
             .expand(INDEX_KEY_INFO, &mut index_key)
             .expect("32 bytes is a valid HKDF-SHA256 output length");
         let db = Self {
             conn: Mutex::new(conn),
-            cipher: XChaCha20Poly1305::new(storage_key.into()),
-            index_key,
+            keys: Keys {
+                cipher: XChaCha20Poly1305::new(storage_key.into()),
+                index_key,
+            },
+            path: path.to_owned(),
+            queue_normal: false,
+            queue: None,
+            uploading: Default::default(),
         };
         // Order matters: rewrite any legacy tables FIRST (they exist under the same names
         // with the old columns, so `CREATE TABLE IF NOT EXISTS` would silently leave them
@@ -138,7 +216,7 @@ impl Db {
     }
 
     fn create_schema(&self) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute_batch(&format!(
+        self.conn().execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS directory (
                  hash_idx TEXT PRIMARY KEY,
                  entry_blob BLOB NOT NULL
@@ -181,6 +259,486 @@ impl Db {
 
     // ── Blind index + sealed records ──────────────────────────────────────────
 
+    fn blind(&self, tag: &str, hash: &str) -> String {
+        self.keys.blind(tag, hash)
+    }
+
+    fn blind_row(&self, target_hash: &str, msg_id: &str) -> String {
+        self.keys.blind_row(target_hash, msg_id)
+    }
+
+    /// Seal a record together with the plaintext mailbox hash it belongs to. The hash has
+    /// to come back at boot (the in-memory maps are keyed by it) and the blind index is
+    /// one-way, so it rides *inside* the ciphertext rather than in a second column.
+    fn seal_record(&self, hash: &str, payload: &str) -> Vec<u8> {
+        self.encrypt(&serde_json::to_vec(&(hash, payload)).expect("two strings serialize"))
+    }
+
+    /// Inverse of [`Self::seal_record`]. `None` for a row written under a different
+    /// `STORAGE_KEY` (or a corrupt one) — callers skip it rather than abort startup.
+    fn open_record(&self, blob: &[u8]) -> Option<(String, String)> {
+        serde_json::from_slice(&self.decrypt(blob)?).ok()
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Vec<u8> {
+        self.keys.encrypt(plain)
+    }
+
+    fn decrypt(&self, blob: &[u8]) -> Option<Vec<u8>> {
+        self.keys.decrypt(blob)
+    }
+
+    // ── Directory (public key material, sealed so the row cannot be linked back
+    //    to the account that owns it) ──────────────────────────────────────────
+
+    pub fn upsert_directory(&self, hash: &str, entry: &DirectoryEntry) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(entry).expect("DirectoryEntry serializes");
+        // The record itself is public material, but leaving it in the clear would undo the
+        // blind index: `kt_entries` publishes (username_hash, identity_key) pairs, so a
+        // plaintext directory row could be matched to one on its keys and re-identified.
+        let blob = self.seal_record(hash, &json);
+        self.conn().execute(
+            "INSERT INTO directory (hash_idx, entry_blob) VALUES (?1, ?2)
+             ON CONFLICT(hash_idx) DO UPDATE SET entry_blob = excluded.entry_blob",
+            params![self.blind(IDX_DIRECTORY, hash), blob],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a directory record (a device revoked from its account's roster).
+    pub fn delete_directory(&self, hash: &str) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "DELETE FROM directory WHERE hash_idx = ?1",
+            params![self.blind(IDX_DIRECTORY, hash)],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_directory(&self) -> rusqlite::Result<Vec<(String, DirectoryEntry)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT entry_blob FROM directory")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let Some((hash, json)) = self.open_record(&row?) else {
+                continue;
+            };
+            if let Ok(entry) = serde_json::from_str(&json) {
+                out.push((hash, entry));
+            }
+        }
+        Ok(out)
+    }
+
+    // ── Messages (envelope encrypted at rest) ─────────────────────────────────
+
+    pub fn insert_message(&self, env: &Envelope, expires_at: Option<u64>) -> rusqlite::Result<()> {
+        self.queue_write(|conn| queue::insert(conn, &self.keys, env, expires_at))
+    }
+
+    /// Drop one delivered message from **one** mailbox, on that mailbox's own ack.
+    ///
+    /// Both halves of the key are required (SP-05). The row key is keyed over
+    /// `(target_hash, msg_id)` and `msg_id` is deliberately shared across mailboxes —
+    /// `prepare_fanout` mints one id per logical message and reuses it for every
+    /// recipient device *and* every sender self-sync copy. Deleting on `msg_id` alone
+    /// therefore erased the durable rows for every other device that had not yet acked:
+    /// silent multi-device data loss on the next relay restart, and — since a sender
+    /// knows every id it sent — a way for any account to delete a message out of
+    /// someone else's mailbox by acking that id on its own socket.
+    pub fn delete_message(&self, target_hash: &str, msg_id: &str) -> rusqlite::Result<()> {
+        self.queue_write(|conn| queue::delete(conn, &self.keys, target_hash, msg_id))
+    }
+
+    /// Drop every queued message for one mailbox (account deletion).
+    pub fn delete_messages_for(&self, target_hash: &str) -> rusqlite::Result<()> {
+        self.queue_write(|conn| queue::delete_mailbox(conn, &self.keys, target_hash))
+    }
+
+    pub fn prune_expired(&self, now: u64) -> rusqlite::Result<()> {
+        self.queue_write(|conn| queue::prune_expired(conn, now))
+    }
+
+    /// Clamp legacy rows with no expiry (written before the server-side TTL ceiling) to
+    /// `ceiling`, so they too eventually prune. New inserts always carry a clamped expiry,
+    /// so this only affects rows migrated from an older schema (M-3).
+    pub fn clamp_null_expiry(&self, ceiling: u64) -> rusqlite::Result<()> {
+        self.queue_write(|conn| queue::clamp_null_expiry(conn, ceiling))
+    }
+
+    /// The reaper's sweep of the queue: expired rows, then legacy rows given the ceiling.
+    /// Submitted to the writer and not waited for (an expired row the relay still holds
+    /// after a crash is swept at the next boot).
+    pub fn sweep_queue(&self, now: u64, ceiling: u64) {
+        let _ = self.submit(
+            vec![
+                queue::Op::PruneExpired(now),
+                queue::Op::ClampNullExpiry(ceiling),
+            ],
+            None,
+            false,
+        );
+    }
+
+    /// Start the message queue's writer: a second connection to this file, on a thread of
+    /// its own, that makes every message-queue write from then on (see [`queue`]). Called
+    /// once the state is loaded, before the relay serves. If the connection does not
+    /// open, the relay says so and keeps writing inline, as through 0.1.71.
+    pub fn start_queue_writer(&mut self) {
+        self.start_queue_writer_with(None);
+    }
+
+    pub(crate) fn start_queue_writer_with(&mut self, hook: Option<queue::Hook>) {
+        if self.queue.is_some() {
+            return;
+        }
+        match queue::Writer::start(&self.path, self.keys.clone(), self.queue_normal, hook) {
+            Ok(w) => self.queue = Some(w),
+            Err(e) => eprintln!(
+                "[db] the message queue's writer did not start ({e}): queued messages are \
+                 written under the state lock, as before"
+            ),
+        }
+    }
+
+    /// Hand message-queue writes to the writer, in the order they were decided: call it
+    /// under the relay's state lock, right where the in-memory queue changed, so the disk
+    /// sees the same order the memory did. `after` runs once the writes are committed (as
+    /// durably as `QUEUE_SYNC` says) — on the writer, in submission order, which is what
+    /// keeps a mailbox's live frames in queue order. With `wait`, the returned
+    /// [`queue::Committed`] resolves at that point; await it **after** releasing the lock.
+    ///
+    /// Without a writer (not started, or stopped), the writes are made here and now, then
+    /// `after` runs — the 0.1.71 behaviour.
+    pub(crate) fn submit(
+        &self,
+        ops: Vec<queue::Op>,
+        after: Option<queue::After>,
+        wait: bool,
+    ) -> queue::Committed {
+        let (job, committed) = queue::Job::new(ops, after, wait);
+        let job = match &self.queue {
+            Some(w) => match w.send(job) {
+                Ok(()) => return committed,
+                Err(job) => job,
+            },
+            None => job,
+        };
+        job.run_inline(|op| {
+            // An attachment is not the queue: it keeps FULL whatever `QUEUE_SYNC` says.
+            let written = match op {
+                queue::Op::Blob { .. } => queue::apply(&self.conn(), &self.keys, op),
+                _ => self.queue_write(|conn| queue::apply(conn, &self.keys, op)),
+            };
+            match written {
+                Ok(()) => true,
+                Err(e) => {
+                    queue::report(&e);
+                    false
+                }
+            }
+        })
+    }
+
+    /// Load all non-expired messages (decrypting each). Corrupt/undecryptable rows are
+    /// skipped rather than aborting startup.
+    pub fn load_messages(&self, now: u64) -> rusqlite::Result<Vec<Envelope>> {
+        let conn = self.conn();
+        let mut stmt =
+            // In insertion order: a mailbox reloads in its queue's order (and sheds its oldest
+            // first if it is over its bounds).
+            conn.prepare("SELECT blob FROM messages WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY rowid")?;
+        let rows = stmt.query_map(params![now as i64], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let blob = row?;
+            if let Some(plain) = self.decrypt(&blob) {
+                if let Ok(env) = serde_json::from_slice::<Envelope>(&plain) {
+                    out.push(env);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ── KT entries (public log — plaintext JSON, global append order) ─────────
+
+    pub fn append_kt_entry(&self, entry: &KtEntry) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(entry).expect("KtEntry serializes");
+        self.conn()
+            .execute("INSERT INTO kt_entries (json) VALUES (?1)", params![json])?;
+        Ok(())
+    }
+
+    /// Append a device-roster epoch to the same ordered table as the KT entries, so the
+    /// boot replay rebuilds the Merkle tree in exactly the original leaf order. Stored
+    /// as a tagged wrapper (`{"roster": …}`) that cannot deserialize as a `KtEntry`.
+    pub fn append_kt_roster(&self, roster: &KtRosterEntry) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(&serde_json::json!({ "roster": roster }))
+            .expect("KtRosterEntry serializes");
+        self.conn()
+            .execute("INSERT INTO kt_entries (json) VALUES (?1)", params![json])?;
+        Ok(())
+    }
+
+    /// Load every KT leaf (bindings and rosters) in append order. Legacy databases hold
+    /// only plain `KtEntry` rows; roster rows carry the tagged wrapper.
+    pub fn load_kt_records(&self) -> rusqlite::Result<Vec<KtRecord>> {
+        #[derive(Deserialize)]
+        struct RosterRow {
+            roster: KtRosterEntry,
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT json FROM kt_entries ORDER BY idx ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row?;
+            if let Ok(entry) = serde_json::from_str::<KtEntry>(&json) {
+                out.push(KtRecord::Binding(entry));
+            } else if let Ok(row) = serde_json::from_str::<RosterRow>(&json) {
+                out.push(KtRecord::Roster(row.roster));
+            }
+        }
+        Ok(out)
+    }
+
+    // ── History-sync blobs (opaque, sealed under the account password/PIN + link
+    //    secret on the client — the relay never holds either input) ────────────
+
+    pub fn insert_sync(&self, id: &str, data: &[u8], expires_at: u64) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO sync_blobs (sync_id, data, expires_at) VALUES (?1, ?2, ?3)",
+            params![id, data, expires_at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_sync(&self, id: &str, now: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT data FROM sync_blobs WHERE sync_id = ?1 AND expires_at > ?2",
+            params![id, now as i64],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+    }
+
+    pub fn prune_sync(&self, now: u64) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        // Look before deleting: a delete takes the file's write lock even when it matches
+        // nothing, and would wait out a queue commit in progress — under the state lock,
+        // once a minute (`delete_if_any`).
+        delete_if_any(
+            &conn,
+            "SELECT EXISTS(SELECT 1 FROM sync_blobs WHERE expires_at <= ?1)",
+            "DELETE FROM sync_blobs WHERE expires_at <= ?1",
+            now,
+        )
+    }
+
+    // ── Attachment blobs (opaque client ciphertext — already E2E encrypted) ───
+
+    pub fn insert_blob(
+        &self,
+        id: &str,
+        data: &[u8],
+        expires_at: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        queue::insert_blob(&self.conn(), id, data, expires_at)
+    }
+
+    /// Store an attachment through the queue's writer (see [`queue`]): the upload is
+    /// answered once the returned handle resolves — committed as durably as before — and
+    /// the state lock is not held while the disk syncs it. Blobs are addressed by a fresh
+    /// random id and nothing else orders against them, so the writer's order is all they
+    /// need. Their bytes count against the storage ceiling from now on.
+    pub(crate) fn submit_blob(
+        &self,
+        id: String,
+        data: Vec<u8>,
+        expires_at: Option<u64>,
+    ) -> queue::Committed {
+        // After the commit (or its failure) the bytes are counted by the table, or not at
+        // all; between the commit and the release they count twice, which only errs
+        // towards full. Released when the job is done with — run or dropped unrun.
+        let in_flight = queue::InFlight::claim(&self.uploading, data.len() as u64);
+        let done: queue::After = Box::new(move |_| drop(in_flight));
+        self.submit(
+            vec![queue::Op::Blob {
+                id,
+                data,
+                expires_at,
+            }],
+            Some(done),
+            true,
+        )
+    }
+
+    /// Fetch a blob if present and not expired.
+    pub fn get_blob(&self, id: &str, now: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT data FROM blobs WHERE blob_id = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+            params![id, now as i64],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+    }
+
+    pub fn prune_blobs(&self, now: u64) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        delete_if_any(
+            &conn,
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1)",
+            "DELETE FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            now,
+        )
+    }
+
+    // ── Push subscriptions (endpoint URL encrypted at rest) ───────────────────
+    // The endpoint URL links a mailbox hash to a push-provider account, so it gets the
+    // same at-rest treatment as message blobs: unreadable off a stolen disk.
+
+    pub fn upsert_push(&self, hash: &str, endpoint: &str) -> rusqlite::Result<()> {
+        let blob = self.seal_record(hash, endpoint);
+        self.conn().execute(
+            "INSERT INTO push (hash_idx, sub_blob) VALUES (?1, ?2)
+             ON CONFLICT(hash_idx) DO UPDATE SET sub_blob = excluded.sub_blob",
+            params![self.blind(IDX_PUSH, hash), blob],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_push(&self, hash: &str) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "DELETE FROM push WHERE hash_idx = ?1",
+            params![self.blind(IDX_PUSH, hash)],
+        )?;
+        Ok(())
+    }
+
+    /// Total bytes held in the two big object stores (attachment + sync blobs), for the
+    /// global storage quota. `LENGTH()` on a BLOB column reads the stored size, not the
+    /// payload, and both tables are small (row counts bounded by the quota itself), so
+    /// this is cheap enough per upload.
+    pub fn storage_bytes(&self) -> rusqlite::Result<u64> {
+        // In flight first, then the table: an upload whose commit lands between the two
+        // reads is then counted once or twice — never zero times, which reading the table
+        // first allows (its snapshot misses the row, and the counter has let go of it).
+        let in_flight = self.uploading.load(std::sync::atomic::Ordering::SeqCst);
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT COALESCE((SELECT SUM(LENGTH(data)) FROM blobs), 0)
+                  + COALESCE((SELECT SUM(LENGTH(data)) FROM sync_blobs), 0)",
+            [],
+            |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
+        )
+        .map(|stored| stored.saturating_add(in_flight))
+    }
+
+    // ── Call-control key bindings ─────────────────────────────────────────────
+    // The binding is public, self-authenticating material (signed by the device's own
+    // roster key and verified by fetchers against the KT roster) — but it names its
+    // `device_id`, and the roster that publishes that id is public too, so a plaintext row
+    // would re-identify the mailbox the blind index is hiding. Sealed like the directory.
+
+    pub fn upsert_call_key(&self, hash: &str, binding_json: &str) -> rusqlite::Result<()> {
+        let blob = self.seal_record(hash, binding_json);
+        self.conn().execute(
+            "INSERT INTO call_keys (hash_idx, binding_blob) VALUES (?1, ?2)
+             ON CONFLICT(hash_idx) DO UPDATE SET binding_blob = excluded.binding_blob",
+            params![self.blind(IDX_CALL_KEY, hash), blob],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_call_key(&self, hash: &str) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "DELETE FROM call_keys WHERE hash_idx = ?1",
+            params![self.blind(IDX_CALL_KEY, hash)],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_call_keys(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT binding_blob FROM call_keys")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(pair) = self.open_record(&row?) {
+                out.push(pair);
+            }
+        }
+        Ok(out)
+    }
+
+    // ── Registration invite codes (hex SHA-256 of consumed codes — never the codes) ──
+
+    /// Mark an invite code (by digest) as consumed. Idempotent.
+    pub fn consume_invite(&self, code_hash: &str) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO used_invites (code_hash) VALUES (?1)",
+            params![code_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Has this invite code (by digest) already been consumed?
+    pub fn invite_used(&self, code_hash: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT 1 FROM used_invites WHERE code_hash = ?1")?;
+        stmt.exists(params![code_hash])
+    }
+
+    pub fn load_push(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT sub_blob FROM push")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(pair) = self.open_record(&row?) {
+                out.push(pair);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_kt_entries(&self) -> rusqlite::Result<Vec<KtEntry>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT json FROM kt_entries ORDER BY idx ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(entry) = serde_json::from_str(&row?) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Run `delete` only if `exists` finds a row. The reaper's sweeps run under the state lock
+/// and almost always match nothing; a read does not wait for the queue writer's commit
+/// (WAL), but a delete takes the write lock even to change nothing, and would.
+fn delete_if_any(conn: &Connection, exists: &str, delete: &str, now: u64) -> rusqlite::Result<()> {
+    let any: bool = conn.query_row(exists, params![now as i64], |r| r.get(0))?;
+    if any {
+        conn.execute(delete, params![now as i64])?;
+    }
+    Ok(())
+}
+
+impl Keys {
     /// Keyed, deterministic index for a mailbox hash in one table. Same input ⇒ same
     /// output, so `WHERE hash_idx = ?` still works; without `index_key` the mapping is a
     /// PRF and the offline dictionary that recovers a username from a SHA-256 does not
@@ -216,19 +774,6 @@ impl Db {
         hex::encode(mac.finalize().into_bytes())
     }
 
-    /// Seal a record together with the plaintext mailbox hash it belongs to. The hash has
-    /// to come back at boot (the in-memory maps are keyed by it) and the blind index is
-    /// one-way, so it rides *inside* the ciphertext rather than in a second column.
-    fn seal_record(&self, hash: &str, payload: &str) -> Vec<u8> {
-        self.encrypt(&serde_json::to_vec(&(hash, payload)).expect("two strings serialize"))
-    }
-
-    /// Inverse of [`Self::seal_record`]. `None` for a row written under a different
-    /// `STORAGE_KEY` (or a corrupt one) — callers skip it rather than abort startup.
-    fn open_record(&self, blob: &[u8]) -> Option<(String, String)> {
-        serde_json::from_slice(&self.decrypt(blob)?).ok()
-    }
-
     fn encrypt(&self, plain: &[u8]) -> Vec<u8> {
         let mut nonce = [0u8; NONCE_LEN];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -248,364 +793,5 @@ impl Db {
         }
         let (nonce, ct) = blob.split_at(NONCE_LEN);
         self.cipher.decrypt(XNonce::from_slice(nonce), ct).ok()
-    }
-
-    // ── Directory (public key material, sealed so the row cannot be linked back
-    //    to the account that owns it) ──────────────────────────────────────────
-
-    pub fn upsert_directory(&self, hash: &str, entry: &DirectoryEntry) -> rusqlite::Result<()> {
-        let json = serde_json::to_string(entry).expect("DirectoryEntry serializes");
-        // The record itself is public material, but leaving it in the clear would undo the
-        // blind index: `kt_entries` publishes (username_hash, identity_key) pairs, so a
-        // plaintext directory row could be matched to one on its keys and re-identified.
-        let blob = self.seal_record(hash, &json);
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO directory (hash_idx, entry_blob) VALUES (?1, ?2)
-             ON CONFLICT(hash_idx) DO UPDATE SET entry_blob = excluded.entry_blob",
-            params![self.blind(IDX_DIRECTORY, hash), blob],
-        )?;
-        Ok(())
-    }
-
-    /// Remove a directory record (a device revoked from its account's roster).
-    pub fn delete_directory(&self, hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM directory WHERE hash_idx = ?1",
-            params![self.blind(IDX_DIRECTORY, hash)],
-        )?;
-        Ok(())
-    }
-
-    pub fn load_directory(&self) -> rusqlite::Result<Vec<(String, DirectoryEntry)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT entry_blob FROM directory")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let Some((hash, json)) = self.open_record(&row?) else {
-                continue;
-            };
-            if let Ok(entry) = serde_json::from_str(&json) {
-                out.push((hash, entry));
-            }
-        }
-        Ok(out)
-    }
-
-    // ── Messages (envelope encrypted at rest) ─────────────────────────────────
-
-    pub fn insert_message(&self, env: &Envelope, expires_at: Option<u64>) -> rusqlite::Result<()> {
-        let plain = serde_json::to_vec(env).expect("Envelope serializes");
-        let blob = self.encrypt(&plain);
-        self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO messages (msg_key, target_idx, blob, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                self.blind_row(env.to.as_str(), &env.msg_id),
-                self.blind(IDX_MESSAGE_TARGET, env.to.as_str()),
-                blob,
-                expires_at.map(|e| e as i64)
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Drop one delivered message from **one** mailbox, on that mailbox's own ack.
-    ///
-    /// Both halves of the key are required (SP-05). The row key is keyed over
-    /// `(target_hash, msg_id)` and `msg_id` is deliberately shared across mailboxes —
-    /// `prepare_fanout` mints one id per logical message and reuses it for every
-    /// recipient device *and* every sender self-sync copy. Deleting on `msg_id` alone
-    /// therefore erased the durable rows for every other device that had not yet acked:
-    /// silent multi-device data loss on the next relay restart, and — since a sender
-    /// knows every id it sent — a way for any account to delete a message out of
-    /// someone else's mailbox by acking that id on its own socket.
-    pub fn delete_message(&self, target_hash: &str, msg_id: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM messages WHERE msg_key = ?1",
-            params![self.blind_row(target_hash, msg_id)],
-        )?;
-        Ok(())
-    }
-
-    /// Drop every queued message for one mailbox (account deletion).
-    pub fn delete_messages_for(&self, target_hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM messages WHERE target_idx = ?1",
-            params![self.blind(IDX_MESSAGE_TARGET, target_hash)],
-        )?;
-        Ok(())
-    }
-
-    pub fn prune_expired(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            params![now as i64],
-        )?;
-        Ok(())
-    }
-
-    /// Clamp legacy rows with no expiry (written before the server-side TTL ceiling) to
-    /// `ceiling`, so they too eventually prune. New inserts always carry a clamped expiry,
-    /// so this only affects rows migrated from an older schema (M-3).
-    pub fn clamp_null_expiry(&self, ceiling: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE messages SET expires_at = ?1 WHERE expires_at IS NULL",
-            params![ceiling as i64],
-        )?;
-        Ok(())
-    }
-
-    /// Load all non-expired messages (decrypting each). Corrupt/undecryptable rows are
-    /// skipped rather than aborting startup.
-    pub fn load_messages(&self, now: u64) -> rusqlite::Result<Vec<Envelope>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT blob FROM messages WHERE expires_at IS NULL OR expires_at > ?1")?;
-        let rows = stmt.query_map(params![now as i64], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let blob = row?;
-            if let Some(plain) = self.decrypt(&blob) {
-                if let Ok(env) = serde_json::from_slice::<Envelope>(&plain) {
-                    out.push(env);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    // ── KT entries (public log — plaintext JSON, global append order) ─────────
-
-    pub fn append_kt_entry(&self, entry: &KtEntry) -> rusqlite::Result<()> {
-        let json = serde_json::to_string(entry).expect("KtEntry serializes");
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("INSERT INTO kt_entries (json) VALUES (?1)", params![json])?;
-        Ok(())
-    }
-
-    /// Append a device-roster epoch to the same ordered table as the KT entries, so the
-    /// boot replay rebuilds the Merkle tree in exactly the original leaf order. Stored
-    /// as a tagged wrapper (`{"roster": …}`) that cannot deserialize as a `KtEntry`.
-    pub fn append_kt_roster(&self, roster: &KtRosterEntry) -> rusqlite::Result<()> {
-        let json = serde_json::to_string(&serde_json::json!({ "roster": roster }))
-            .expect("KtRosterEntry serializes");
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("INSERT INTO kt_entries (json) VALUES (?1)", params![json])?;
-        Ok(())
-    }
-
-    /// Load every KT leaf (bindings and rosters) in append order. Legacy databases hold
-    /// only plain `KtEntry` rows; roster rows carry the tagged wrapper.
-    pub fn load_kt_records(&self) -> rusqlite::Result<Vec<KtRecord>> {
-        #[derive(Deserialize)]
-        struct RosterRow {
-            roster: KtRosterEntry,
-        }
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT json FROM kt_entries ORDER BY idx ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row?;
-            if let Ok(entry) = serde_json::from_str::<KtEntry>(&json) {
-                out.push(KtRecord::Binding(entry));
-            } else if let Ok(row) = serde_json::from_str::<RosterRow>(&json) {
-                out.push(KtRecord::Roster(row.roster));
-            }
-        }
-        Ok(out)
-    }
-
-    // ── History-sync blobs (opaque, sealed under the account password/PIN + link
-    //    secret on the client — the relay never holds either input) ────────────
-
-    pub fn insert_sync(&self, id: &str, data: &[u8], expires_at: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO sync_blobs (sync_id, data, expires_at) VALUES (?1, ?2, ?3)",
-            params![id, data, expires_at as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_sync(&self, id: &str, now: u64) -> rusqlite::Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT data FROM sync_blobs WHERE sync_id = ?1 AND expires_at > ?2",
-            params![id, now as i64],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-    }
-
-    pub fn prune_sync(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM sync_blobs WHERE expires_at <= ?1",
-            params![now as i64],
-        )?;
-        Ok(())
-    }
-
-    // ── Attachment blobs (opaque client ciphertext — already E2E encrypted) ───
-
-    pub fn insert_blob(
-        &self,
-        id: &str,
-        data: &[u8],
-        expires_at: Option<u64>,
-    ) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO blobs (blob_id, data, expires_at) VALUES (?1, ?2, ?3)",
-            params![id, data, expires_at.map(|e| e as i64)],
-        )?;
-        Ok(())
-    }
-
-    /// Fetch a blob if present and not expired.
-    pub fn get_blob(&self, id: &str, now: u64) -> rusqlite::Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT data FROM blobs WHERE blob_id = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
-            params![id, now as i64],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-    }
-
-    pub fn prune_blobs(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            params![now as i64],
-        )?;
-        Ok(())
-    }
-
-    // ── Push subscriptions (endpoint URL encrypted at rest) ───────────────────
-    // The endpoint URL links a mailbox hash to a push-provider account, so it gets the
-    // same at-rest treatment as message blobs: unreadable off a stolen disk.
-
-    pub fn upsert_push(&self, hash: &str, endpoint: &str) -> rusqlite::Result<()> {
-        let blob = self.seal_record(hash, endpoint);
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO push (hash_idx, sub_blob) VALUES (?1, ?2)
-             ON CONFLICT(hash_idx) DO UPDATE SET sub_blob = excluded.sub_blob",
-            params![self.blind(IDX_PUSH, hash), blob],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_push(&self, hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM push WHERE hash_idx = ?1",
-            params![self.blind(IDX_PUSH, hash)],
-        )?;
-        Ok(())
-    }
-
-    /// Total bytes held in the two big object stores (attachment + sync blobs), for the
-    /// global storage quota. `LENGTH()` on a BLOB column reads the stored size, not the
-    /// payload, and both tables are small (row counts bounded by the quota itself), so
-    /// this is cheap enough per upload.
-    pub fn storage_bytes(&self) -> rusqlite::Result<u64> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT COALESCE((SELECT SUM(LENGTH(data)) FROM blobs), 0)
-                  + COALESCE((SELECT SUM(LENGTH(data)) FROM sync_blobs), 0)",
-            [],
-            |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
-        )
-    }
-
-    // ── Call-control key bindings ─────────────────────────────────────────────
-    // The binding is public, self-authenticating material (signed by the device's own
-    // roster key and verified by fetchers against the KT roster) — but it names its
-    // `device_id`, and the roster that publishes that id is public too, so a plaintext row
-    // would re-identify the mailbox the blind index is hiding. Sealed like the directory.
-
-    pub fn upsert_call_key(&self, hash: &str, binding_json: &str) -> rusqlite::Result<()> {
-        let blob = self.seal_record(hash, binding_json);
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO call_keys (hash_idx, binding_blob) VALUES (?1, ?2)
-             ON CONFLICT(hash_idx) DO UPDATE SET binding_blob = excluded.binding_blob",
-            params![self.blind(IDX_CALL_KEY, hash), blob],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_call_key(&self, hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM call_keys WHERE hash_idx = ?1",
-            params![self.blind(IDX_CALL_KEY, hash)],
-        )?;
-        Ok(())
-    }
-
-    pub fn load_call_keys(&self) -> rusqlite::Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT binding_blob FROM call_keys")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            if let Some(pair) = self.open_record(&row?) {
-                out.push(pair);
-            }
-        }
-        Ok(out)
-    }
-
-    // ── Registration invite codes (hex SHA-256 of consumed codes — never the codes) ──
-
-    /// Mark an invite code (by digest) as consumed. Idempotent.
-    pub fn consume_invite(&self, code_hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO used_invites (code_hash) VALUES (?1)",
-            params![code_hash],
-        )?;
-        Ok(())
-    }
-
-    /// Has this invite code (by digest) already been consumed?
-    pub fn invite_used(&self, code_hash: &str) -> rusqlite::Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT 1 FROM used_invites WHERE code_hash = ?1")?;
-        stmt.exists(params![code_hash])
-    }
-
-    pub fn load_push(&self) -> rusqlite::Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT sub_blob FROM push")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            if let Some(pair) = self.open_record(&row?) {
-                out.push(pair);
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn load_kt_entries(&self) -> rusqlite::Result<Vec<KtEntry>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT json FROM kt_entries ORDER BY idx ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            if let Ok(entry) = serde_json::from_str(&row?) {
-                out.push(entry);
-            }
-        }
-        Ok(out)
     }
 }

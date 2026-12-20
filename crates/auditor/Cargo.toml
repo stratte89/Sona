@@ -3,7 +3,7 @@ name = "auditor"
 version = "0.0.0"
 edition = "2021"
 description = "Standalone Sona Key Transparency auditor: witnesses a relay's signed tree heads over time and produces non-repudiable evidence if the log is rewritten, rolled back, or forked."
-license = "AGPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "sona-auditor"

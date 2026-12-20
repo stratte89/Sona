@@ -77,6 +77,20 @@ ssh "$SSH_HOST" 'set -e
 	systemctl restart sona-auditor || true
 	sleep 1
 	systemctl is-active sona-relay && echo "relay: up"
-	systemctl is-active sona-auditor && echo "auditor: up" || echo "auditor: not active (ok if you run it elsewhere)"'
+	# The auditor exits at once when the relay refuses it (no access token, or pointed at
+	# the relay port instead of the public URL) and systemd restarts it every 30 s: give
+	# it a moment, then say so loudly — "not active" went unnoticed for months once.
+	if systemctl is-enabled -q sona-auditor 2>/dev/null; then
+		sleep 5
+		if systemctl is-active -q sona-auditor; then
+			echo "auditor: up"
+		else
+			echo "WARNING: sona-auditor is enabled but NOT running — the KT log is not being witnessed here. Its last words:"
+			journalctl -u sona-auditor -n 3 --no-pager -o cat | grep -v "^sona-auditor.service\|^Started\|^Stopped" || true
+			echo "         (fix: docs/DEPLOYMENT.md, \"Auditing a private relay\")"
+		fi
+	else
+		echo "auditor: not installed/enabled on this host (fine if you run it elsewhere)"
+	fi'
 
 log "done. verify externally:  curl -sS https://YOUR-DOMAIN/v1/kt/pubkey"

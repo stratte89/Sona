@@ -203,10 +203,9 @@ pub fn encode_key(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::rngs::OsRng;
 
     fn keypair() -> (SigningKey, String) {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let vk_b64 = b64e(sk.verifying_key().as_bytes());
         (sk, vk_b64)
     }

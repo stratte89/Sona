@@ -1,7 +1,7 @@
 //! Server-frame decoding: one WS frame in, one [`Decoded`] out. Split from the
 //! payload definitions in `wire/mod.rs` so neither side grows back into a monolith.
 
-use super::ChatPayload;
+use super::{ChatPayload, DropReason, Dropped};
 use crate::*;
 
 /// What a decoded server WS frame means to the client.
@@ -28,7 +28,11 @@ pub enum Decoded {
     /// account can **never** decrypt (corrupt, replayed after the ratchet advanced, or
     /// not for us) — ack it anyway, or it sits in the mailbox forever, is redelivered on
     /// every reconnect, and eventually fills the mailbox cap so *new* messages bounce.
-    Ignore { ack_msg_id: Option<String> },
+    /// `dropped` says what such a message frame was, as far as that can be told unopened.
+    Ignore {
+        ack_msg_id: Option<String>,
+        dropped: Option<Dropped>,
+    },
 }
 
 pub(crate) fn ack_frame(msg_id: &str) -> String {
@@ -40,7 +44,10 @@ pub(crate) fn ack_frame(msg_id: &str) -> String {
 /// [`Decoded::Ignore`] *with their msg_id* so the caller can purge them (see enum docs).
 pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Decoded::Ignore { ack_msg_id: None };
+        return Decoded::Ignore {
+            ack_msg_id: None,
+            dropped: None,
+        };
     };
     match v["type"].as_str() {
         Some("ready") => Decoded::Ready,
@@ -50,21 +57,51 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
             // Salvage the msg_id even off frames we end up unable to decode, so they can
             // still be acked out of the mailbox.
             let raw_id = v["envelope"]["msg_id"].as_str().map(str::to_string);
-            let ignore = |id: Option<String>| Decoded::Ignore { ack_msg_id: id };
+            let mut dropped = Dropped {
+                kind: None,
+                wake: None,
+                prekey: None,
+                why: DropReason::Malformed,
+                sender_key: None,
+            };
+            let ignore = |id: Option<String>, dropped: Dropped| Decoded::Ignore {
+                ack_msg_id: id,
+                dropped: Some(dropped),
+            };
             let Ok(envelope) = serde_json::from_value::<Envelope>(v["envelope"].clone()) else {
-                return ignore(raw_id);
+                return ignore(raw_id, dropped);
             };
+            dropped.kind = Some(envelope.kind);
+            dropped.wake = Some(envelope.wake);
             let Ok(cipher) = serde_json::from_str::<CiphertextMessage>(&envelope.ciphertext) else {
-                return ignore(raw_id);
+                return ignore(raw_id, dropped);
             };
-            let Ok((sender, wire)) = account.ratchet().decrypt_unattributed(&cipher) else {
-                return ignore(raw_id); // not for us / corrupt / already consumed
+            dropped.prekey = Some(cipher.message_type == 0);
+            let (sender, wire) = match account.ratchet().decrypt_unattributed(&cipher) {
+                Ok(opened) => opened,
+                // Not for us / corrupt / already consumed.
+                Err(e) => {
+                    dropped.why = match e {
+                        crypto_core::ratchet::RatchetError::Malformed(_) => DropReason::Malformed,
+                        crypto_core::ratchet::RatchetError::NoSession => DropReason::NoSession,
+                        _ => DropReason::NotOpened,
+                    };
+                    dropped.sender_key = crypto_core::ratchet::prekey_sender(&cipher);
+                    return ignore(raw_id, dropped);
+                }
             };
             let parsed = STANDARD_NO_PAD
                 .decode(&wire)
                 .ok()
                 .and_then(|padded| padding::unpad(&padded))
-                .and_then(|json| serde_json::from_slice::<ChatPayload>(&json).ok());
+                .and_then(|json| serde_json::from_slice::<ChatPayload>(&json).ok())
+                .map(|mut payload| {
+                    // Call deadlines arrive in the relay's time; everything downstream
+                    // compares them against the local clock, so bring them back to it
+                    // here — the one place every inbound signal passes (see `relayclock`).
+                    payload.rebase_call_times(-crate::relayclock::offset_secs());
+                    payload
+                });
             let event = match parsed {
                 Some(ChatPayload::Text {
                     body,
@@ -148,6 +185,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     expire_secs,
                     reply,
                     fwd,
+                    after,
                 }) => InboundEvent::GroupMessage {
                     sender_identity_key: sender,
                     group_id,
@@ -157,6 +195,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     expire_secs,
                     reply,
                     forwarded: fwd,
+                    after,
                 },
                 Some(ChatPayload::GroupEdit {
                     group_id,
@@ -190,6 +229,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     ts,
                     expire_secs,
                     fwd,
+                    after,
                 }) => InboundEvent::GroupAttachment {
                     sender_identity_key: sender,
                     group_id,
@@ -198,6 +238,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     sent_at: ts,
                     expire_secs,
                     forwarded: fwd,
+                    after,
                 },
                 Some(ChatPayload::GroupTimer { group_id, secs }) => {
                     InboundEvent::GroupTimerUpdate {
@@ -326,6 +367,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     coordinator_device_id,
                     coordinator_reply_to_mailbox,
                     resume,
+                    caps,
                 }) => InboundEvent::GroupCallOfferedV2 {
                     sender_identity_key: sender,
                     sender_username: from,
@@ -344,6 +386,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     coordinator_device_id,
                     coordinator_reply_to_mailbox,
                     resume,
+                    caps,
                 },
                 Some(ChatPayload::GroupCallAnswerClaimV2 {
                     group_id,
@@ -410,6 +453,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     expire_secs,
                     fwd,
+                    after,
                 }) => InboundEvent::SelfSentText {
                     sender_identity_key: sender,
                     peer_key,
@@ -420,6 +464,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     expire_secs,
                     forwarded: fwd,
+                    after,
                 },
                 Some(ChatPayload::SelfFile {
                     peer_key,
@@ -428,6 +473,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     attachment,
                     expire_secs,
                     fwd,
+                    after,
                 }) => InboundEvent::SelfSentFile {
                     sender_identity_key: sender,
                     peer_key,
@@ -436,6 +482,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     attachment,
                     expire_secs,
                     forwarded: fwd,
+                    after,
                 },
                 Some(ChatPayload::SelfSeen { peer_key, ids }) => InboundEvent::SelfReadSeen {
                     sender_identity_key: sender,
@@ -570,14 +617,21 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     group_id,
                     typing,
                 },
-                None => return ignore(Some(envelope.msg_id)),
+                None => {
+                    dropped.why = DropReason::UnknownPayload;
+                    dropped.sender_key = Some(sender);
+                    return ignore(Some(envelope.msg_id), dropped);
+                }
             };
             Decoded::Event {
                 event,
                 ack_msg_id: envelope.msg_id,
             }
         }
-        _ => Decoded::Ignore { ack_msg_id: None },
+        _ => Decoded::Ignore {
+            ack_msg_id: None,
+            dropped: None,
+        },
     }
 }
 
@@ -680,6 +734,7 @@ mod wire_tests {
             coordinator_device_id: "0".into(),
             coordinator_reply_to_mailbox: "b".repeat(64),
             resume: false,
+            caps: Vec::new(),
         };
         assert_eq!(wake_class_for(&group_offer), WakeClass::Call);
         if let ChatPayload::GroupCallOfferV2 { resume, .. } = &mut group_offer {

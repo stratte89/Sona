@@ -300,7 +300,8 @@ sona/                   # backend workspace (Cargo.toml: members = crates/*, exc
 │   ├── client-core/          # headless client SDK — api/ (commands), history/ (E2E state
 │   │                         #   machine), multidevice/, wire/ (payloads), calls, media
 │   └── desktop/              # Tauri 2 app (Windows/Linux/Android); thin shell over client-core
-│       ├── src-tauri/        # Rust shell: cmd/ (Tauri commands), call/, delivery engine,
+│       ├── src-tauri/        # Rust shell: cmd/ (Tauri commands), call/, media_shell/
+│       │                     #   (capture, share audio, frames to the page), delivery engine,
 │       │                     #   Android bridges (audio, push, keystore, attestation)
 │       └── src/              # static web UI: js/ (ordered modules, no bundler), vendor/
 ├── docs/                     # PROTOCOL · KEY_TRANSPARENCY · THREAT_MODEL · GROUPS ·
@@ -347,13 +348,19 @@ sona/                   # backend workspace (Cargo.toml: members = crates/*, exc
 - **Beyond the plan (all shipped):** groups with admin-signed membership epochs + content
   quarantine (`docs/GROUPS.md`); Signal-style multi-device with KT device rosters,
   QR linking, hardware attestation, primary transfer (`docs/MULTI_DEVICE.md`); voice,
-  video, screen-share (with system audio), and mesh group calls over blind relay rooms
-  (WS + QUIC), with camera/microphone/share pickers and optional GPU H.264 encoding;
+  video, screen-share (with system audio; in a 1:1 call both people may share at once,
+  on a stage of stream tiles), and mesh group calls over blind relay rooms
+  (WS + QUIC) — voice, and screen shares encoded once and sent per pair, in full to the
+  members who have one on their stage and as a thumbnail to the rest
+  (`docs/GROUPS.md`) — with camera/microphone/share pickers and optional GPU H.264
+  encoding;
   headless delivery engine, native ring, UnifiedPush/FCM wake-class push
   (`docs/NOTIFICATIONS.md`); message requests; disappearing messages; username rename +
   release/takeover; account deletion; relay access tiers (open/token/stealth);
   SOCKS5/Tor routing; GrapheneOS-grade Android hardening (StrongBox, MTE —
   `docs/ANDROID_HARDENING.md`).
+
+Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`).
 
 Test status: **544 tests green** — 244 backend (`cargo test`), 210 client SDK
 (`cd clients && cargo test`, which spins a real relay up in-process) and 90 in the app

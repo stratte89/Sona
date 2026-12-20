@@ -14,7 +14,12 @@ use crate::*;
 pub(crate) async fn call_accept_inner(inner: &Arc<Mutex<Session>>) -> Result<(), String> {
     let mut s = inner.lock().await;
     let offer = s.incoming.take().ok_or("no incoming call")?;
-    if s.call.is_some() || s.group_call.is_some() || s.claiming.is_some() || s.call_setup {
+    if s.call.is_some()
+        || s.group_call.is_some()
+        || s.claiming.is_some()
+        || s.answering.is_some()
+        || s.call_setup
+    {
         return Err("already in a call".into());
     }
     // Accept, not cancel: the system call stays up through the claim and becomes active
@@ -47,6 +52,7 @@ pub(crate) async fn call_accept_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
         expires_at,
     )?;
     s.persist()?;
+    crate::diag!("[call] answered here: claim sent to the caller, waiting for its winner");
     let timeout = ClaimTimeout {
         claim_nonce: claim_nonce.clone(),
         call_instance_id: offer.call_instance_id.clone(),

@@ -11,7 +11,7 @@ struct PubkeyResponse {
 }
 
 pub(crate) async fn kt_pubkey(State(state): State<AppState>) -> Response {
-    let pubkey = state.inner.lock().unwrap().kt.verifying_key_b64();
+    let pubkey = state.lock_inner().kt.verifying_key_b64();
     (StatusCode::OK, Json(PubkeyResponse { pubkey })).into_response()
 }
 
@@ -19,7 +19,7 @@ pub(crate) async fn kt_sth(State(state): State<AppState>, headers: HeaderMap) ->
     if let Some(denied) = metered(&headers, &state, "kt") {
         return denied;
     }
-    let sth = state.inner.lock().unwrap().kt.sth(now());
+    let sth = state.lock_inner().kt.sth(now());
     (StatusCode::OK, Json(sth)).into_response()
 }
 
@@ -43,7 +43,7 @@ pub(crate) async fn kt_proof(
     if let Some(denied) = metered(&headers, &state, "kt") {
         return denied;
     }
-    let inner = state.inner.lock().unwrap();
+    let inner = state.lock_inner();
     let Some(index) = inner.kt.latest_index_for(&hash) else {
         return (StatusCode::NOT_FOUND, "no key transparency entry").into_response();
     };
@@ -86,7 +86,7 @@ pub(crate) async fn kt_consistency(
     if let Some(denied) = metered(&headers, &state, "kt") {
         return denied;
     }
-    let inner = state.inner.lock().unwrap();
+    let inner = state.lock_inner();
     let Some(proof) = inner.kt.consistency(q.from) else {
         return (StatusCode::BAD_REQUEST, "from exceeds current size").into_response();
     };
@@ -123,11 +123,11 @@ pub(crate) async fn publish_roster(
         return (StatusCode::BAD_REQUEST, "malformed username_hash").into_response();
     }
 
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Roster appends grow the permanent public log — same strict budget as /register,
     // and the same permanent-growth backstop (SP-11).
-    if !inner.auth_rate.check(&format!("roster:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    if let Err(wait) = inner.auth_rate.admit(&format!("roster:{key}"), now()) {
+        return rate_limited(wait);
     }
     if !inner.kt_growth_rate.check(&format!("kt:{key}"), now()) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
@@ -277,7 +277,7 @@ pub(crate) async fn kt_roster(
     if let Some(denied) = metered(&headers, &state, "kt") {
         return denied;
     }
-    let inner = state.inner.lock().unwrap();
+    let inner = state.lock_inner();
     let Some(index) = inner.kt.latest_roster_index_for(&hash) else {
         return (StatusCode::NOT_FOUND, "no device roster").into_response();
     };
@@ -354,7 +354,7 @@ pub(crate) async fn kt_leaves(
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let msg = protocol_types::kt_leaves_signing_message(&req.hash, &req.nonce);
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if let Err(err) = super::push::consume_and_verify(
         &mut inner,
         &req.hash,

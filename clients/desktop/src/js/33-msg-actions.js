@@ -86,18 +86,32 @@ function reactMoreButton(m, closer) {
   };
   return b;
 }
+// One toggle per (message, emoji) at a time. Every surface that reacts — chip, quick
+// row, full picker, details sheet — decided add-or-remove from the thread as it was
+// last painted; a second tap before the repaint would repeat the first decision rather
+// than reverse it, so it is dropped instead of sent.
+const reactionsInFlight = new Set();
 async function toggleReaction(m, emoji, add) {
+  const key = `${m.msg_id}\u0000${emoji}`;
+  if (reactionsInFlight.has(key)) return;
+  reactionsInFlight.add(key);
+  // The conversation this was tapped in. `cur` can move on while the call is out (a
+  // notification tap, the back gesture) and the reaction must still go where it was
+  // aimed — and the repaint must not paint this thread into another one.
+  const { kind, peer, username } = cur;
+  const still = () => cur.peer === peer && cur.kind === kind;
+  const repaint = () => still() && (kind === 'group' ? renderGroupThread(peer) : renderThread(peer));
   try {
-    if (cur.kind === 'group') {
-      await invoke('react_group', { groupId: cur.peer, msgId: m.msg_id, emoji, add });
-      await renderGroupThread(cur.peer);
-    } else {
-      await invoke('react', { username: cur.username, peer: cur.peer, msgId: m.msg_id, emoji, add });
-      await renderThread(cur.peer);
-    }
+    if (kind === 'group') await invoke('react_group', { groupId: peer, msgId: m.msg_id, emoji, add });
+    else await invoke('react', { username, peer, msgId: m.msg_id, emoji, add });
     // Teach the adaptive quick row (adds only — removing isn't preference).
     if (add) noteReactionUsed(emoji);
-  } catch (e) { toast('Reaction failed: ' + say(e), 'err'); }
+    await repaint();
+  } catch (e) {
+    toast('Reaction failed: ' + say(e), 'err');
+    // The backend undoes a reaction it could not send; show the thread as it now is.
+    try { await repaint(); } catch (_) {}
+  } finally { reactionsInFlight.delete(key); }
 }
 // A small emoji picker anchored directly above the message (falls back to the pointer
 // when no anchor is known). Clamped to the viewport on every side.
@@ -116,14 +130,23 @@ function openReactionPicker(x, y, m, anchor) {
   p.appendChild(reactMoreButton(m, hideCtx));
   p.hidden = false;
   const r = p.getBoundingClientRect();
-  let left = x, top = y - r.height - 8;
-  if (anchor) {
+  // Stay inside the visible part of the thread: the bar belongs to a message, and one
+  // floating over the header or the composer reads as belonging to nothing.
+  const pane = $('#th-thread').getBoundingClientRect();
+  const fits = (t) => t >= pane.top + 4 && t + r.height <= pane.bottom - 4;
+  let left = x - r.width / 2, top = y - r.height - 12;
+  if (anchor && anchor.isConnected) {
     const a = anchor.getBoundingClientRect();
     left = anchor.classList.contains('out') ? a.right - r.width : a.left;
-    top = a.top - r.height - 8;
-    // No room above (once the status bar is accounted for) → flip below the message.
-    if (top < safeInsets().top + SAFE_GAP) top = a.bottom + 8;
+    const above = a.top - r.height - 8, below = a.bottom + 8;
+    // Above the message; below it when its top is too close to the pane's edge. A
+    // message taller than the pane has neither end on screen — then next to the
+    // pointer, which is where the user is looking.
+    if (fits(above)) top = above;
+    else if (fits(below)) top = below;
   }
+  left = Math.max(pane.left + 8, Math.min(left, pane.right - r.width - 8));
+  top = Math.max(pane.top + 4, Math.min(top, pane.bottom - r.height - 4));
   const at = clampSafe(left, top, r.width, r.height);
   p.style.left = at.left + 'px';
   p.style.top = at.top + 'px';
@@ -309,15 +332,13 @@ function msgMenu(m, anchorEl, skipReact) {
   if (canSend) items.push({
     label: m.pinned ? 'Unpin' : 'Pin', icon: 'pin',
     fn: async () => {
+      const { kind, peer, username } = cur; // where it was tapped, not where we end up
+      const repaint = () => cur.peer === peer && (kind === 'group' ? renderGroupThread(peer) : renderThread(peer));
       try {
-        if (cur.kind === 'group') {
-          await invoke('set_group_msg_pinned', { groupId: cur.peer, msgId: m.msg_id, pin: !m.pinned });
-          await renderGroupThread(cur.peer);
-        } else {
-          await invoke('set_msg_pinned', { username: cur.username, peer: cur.peer, msgId: m.msg_id, pin: !m.pinned });
-          await renderThread(cur.peer);
-        }
-      } catch (e) { toast(say(e), 'err'); }
+        if (kind === 'group') await invoke('set_group_msg_pinned', { groupId: peer, msgId: m.msg_id, pin: !m.pinned });
+        else await invoke('set_msg_pinned', { username, peer, msgId: m.msg_id, pin: !m.pinned });
+        await repaint();
+      } catch (e) { toast(say(e), 'err'); try { await repaint(); } catch (_) {} }
     },
   });
   if (m.attachment) {
@@ -355,20 +376,21 @@ function editModal(m) {
   const inputEl = card.querySelector('#mo-edit');
   inputEl.value = m.body;
   inputEl.focus();
-  card.querySelector('#mo-save').onclick = async () => {
+  // The conversation the modal was opened in: `cur` may have moved by the time Save
+  // is pressed or the call returns, and the edit belongs to this message's thread.
+  const { peer, username } = cur;
+  const save = async () => {
     const text = inputEl.value.trim();
     closeModal();
     if (!text || text === m.body) return;
     try {
-      if (isGroup) {
-        await invoke('edit_group_message', { groupId: cur.peer, msgId: m.msg_id, text });
-        renderGroupThread(cur.peer);
-      } else {
-        await invoke('edit_message', { username: cur.username, peer: cur.peer, msgId: m.msg_id, text });
-        renderThread(cur.peer);
-      }
+      if (isGroup) await invoke('edit_group_message', { groupId: peer, msgId: m.msg_id, text });
+      else await invoke('edit_message', { username, peer, msgId: m.msg_id, text });
+      if (cur.peer === peer) (isGroup ? renderGroupThread : renderThread)(peer);
     } catch (e) { toast(say(e), 'err'); }
   };
+  card.querySelector('#mo-save').onclick = save;
+  inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
   card.querySelector('#mo-no').onclick = closeModal;
 }
 
@@ -376,7 +398,8 @@ function deleteMsgModal(m) {
   // Note thread: there is no "everyone" — only this device's copy.
   const mine = m.direction === 'outgoing' && !(cur.kind === 'group' && cur.left) && !cur.note;
   const isGroup = cur.kind === 'group';
-  const repaint = () => { (isGroup ? renderGroupThread : renderThread)(cur.peer); loadChats(); };
+  const { peer, username } = cur; // the thread the modal was opened in
+  const repaint = () => { if (cur.peer === peer) (isGroup ? renderGroupThread : renderThread)(peer); loadChats(); };
   const card = openModal(
     `<h3>Delete message?</h3>
      <p>${mine ? `For everyone also removes it from ${isGroup ? "every member's device (their clients cooperate — they already hold the text)" : 'their device (their client cooperates — it already holds the text)'}.` : 'Removed from this device only.'}</p>
@@ -386,8 +409,8 @@ function deleteMsgModal(m) {
   card.querySelector('#mo-me').onclick = async () => {
     closeModal();
     try {
-      if (isGroup) await invoke('delete_group_message', { groupId: cur.peer, msgId: m.msg_id });
-      else await invoke('delete_message', { peer: cur.peer, msgId: m.msg_id });
+      if (isGroup) await invoke('delete_group_message', { groupId: peer, msgId: m.msg_id });
+      else await invoke('delete_message', { peer, msgId: m.msg_id });
       purgeMediaCache(m.msg_id);
       repaint();
     } catch (e) { toast(say(e), 'err'); }
@@ -396,8 +419,8 @@ function deleteMsgModal(m) {
   if (all) all.onclick = async () => {
     closeModal();
     try {
-      if (isGroup) await invoke('delete_group_message_everyone', { groupId: cur.peer, msgId: m.msg_id });
-      else await invoke('delete_message_everyone', { username: cur.username, peer: cur.peer, msgId: m.msg_id });
+      if (isGroup) await invoke('delete_group_message_everyone', { groupId: peer, msgId: m.msg_id });
+      else await invoke('delete_message_everyone', { username, peer, msgId: m.msg_id });
       purgeMediaCache(m.msg_id);
       repaint();
     } catch (e) { toast(say(e), 'err'); }

@@ -350,8 +350,9 @@ async fn a_control_flood_is_bounded_by_the_sender_rate_limit() {
     let bob_hash = IdentityHash::from_identifier("bob-control-flood")
         .as_str()
         .to_string();
-    // 60 envelopes per minute per client address (RateLimiter::new(60, 60)).
-    for i in 0..60 {
+    // The per-address envelope budget (`MESSAGES_PER_MINUTE` a minute).
+    let budget = server::state::MESSAGES_PER_MINUTE;
+    for i in 0..budget {
         let (status, _) = post_json(
             &state,
             "/v1/messages",
@@ -367,7 +368,7 @@ async fn a_control_flood_is_bounded_by_the_sender_rate_limit() {
     let (status, _) = post_json(
         &state,
         "/v1/messages",
-        envelope_class(&bob_hash, "x60", WakeClass::CallControl),
+        envelope_class(&bob_hash, &format!("x{budget}"), WakeClass::CallControl),
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);

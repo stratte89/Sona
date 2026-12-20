@@ -11,16 +11,27 @@ const callUi = {
   // ('hardware' | 'software' | 'idle'), why if it declined, and which media transport
   // the call negotiated ('quic' | 'ws').
   videoEncode: 'idle', videoEncodeWhy: null, transport: null,
+  // Which way the share's audio is taken ('exclude' | 'byapp' | 'endpoint' | 'apps' |
+  // 'off' | 'android'), and why when it fell back.
+  shareAudioRoute: 'off', shareAudioWhy: null,
   // user hung up while setup was still in flight → kill the call when it lands
   cancelled: false,
   // group call: same overlay, voice-only; `peers` = usernames with audio flowing
   group: false, peers: new Set(),
+  // group call: everyone heard in it since we joined, and whose leave was announced
+  everPeers: new Set(), leftSaid: new Set(),
   // 1:1 media leg dropped, backend resuming silently — freezes the timer text
   reconnecting: false,
   // Android: call audio routed to the loudspeaker (earpiece is the default).
   speakerOn: false,
+  // The user tapped the loudspeaker button before the call connected. Kept apart from
+  // `speakerOn` on purpose: that one also mirrors the platform's route once connected.
+  speakerArmed: false,
   // Minimised into the corner bubble (the rest of the app is in use).
   collapsed: false,
+  // The call is shown in a window of its own (91-callwin.js): this window is the chat
+  // again, with the call as a small card, and paints none of its video.
+  away: false,
   // Android audio routes: {bt, bt_name, route} from the backend; null off-call.
   // pendingRoute = user's pick made before 'connected' (applied when audio starts).
   routes: null, pendingRoute: null,
@@ -36,7 +47,12 @@ function updateRouteBtn() {
     b.setAttribute('aria-label', 'Audio output');
     b.classList.toggle('on', r.route === 'bluetooth' || r.route === 'speaker');
   } else {
-    if (r) callUi.speakerOn = r.route === 'speaker';
+    // Mirror the platform's route only once audio is up. Before that the reported
+    // route is not the call's: while a phone rings, the system has the ringtone on the
+    // loudspeaker and says so. Reading that as "the user wants speaker" is how an
+    // answered call used to come up on the loudspeaker, button lit, with nobody having
+    // touched it — the connect step below then asked for exactly that.
+    if (r && callUi.mode === 'connected') callUi.speakerOn = r.route === 'speaker';
     b.innerHTML = icon('vol');
     b.setAttribute('aria-label', 'Loudspeaker');
     b.classList.toggle('on', callUi.speakerOn);
@@ -49,241 +65,45 @@ async function refreshRoutes() {
   updateRouteBtn();
 }
 
-// ── Call progress tones: outgoing ringback + end-of-call beep ────────────────────
-// Android plays them natively on the voice-call stream (webview audio is silent in
-// MODE_IN_COMMUNICATION); the desktop webview synthesizes the same tones with WebAudio.
-let ringbackOn = false;
-let toneCtx = null, ringbackTimer = null, ringNodes = null;
-function toneBeep(freq, at, dur, gain = 0.12) {
-  const o = toneCtx.createOscillator(), g = toneCtx.createGain();
-  o.frequency.value = freq;
-  g.gain.setValueAtTime(0, at);
-  g.gain.linearRampToValueAtTime(gain, at + 0.02);
-  g.gain.setValueAtTime(gain, at + dur - 0.03);
-  g.gain.linearRampToValueAtTime(0, at + dur);
-  o.connect(g).connect(toneCtx.destination);
-  o.start(at); o.stop(at + dur + 0.01);
-  return g;
-}
-function startRingback() {
-  if (ringbackOn) return;
-  ringbackOn = true;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'ringback' }).catch(() => {}); return; }
-  try {
-    toneCtx = toneCtx || new AudioContext();
-    // ETSI ringback: 425 Hz, 1 s on / 4 s off.
-    const cycle = () => { ringNodes = toneBeep(425, toneCtx.currentTime + 0.05, 1.0); };
-    cycle();
-    ringbackTimer = setInterval(cycle, 5000);
-  } catch (_) {}
-}
-function stopRingback() {
-  if (!ringbackOn) return;
-  ringbackOn = false;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'stop' }).catch(() => {}); return; }
-  clearInterval(ringbackTimer); ringbackTimer = null;
-  if (ringNodes) { try { ringNodes.disconnect(); } catch (_) {} ringNodes = null; }
-}
-function endBeep() {
-  stopRingback();
-  stopIncomingRing();
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'end' }).catch(() => {}); return; }
-  try {
-    toneCtx = toneCtx || new AudioContext();
-    const t = toneCtx.currentTime + 0.02;
-    toneBeep(425, t, 0.14); toneBeep(425, t + 0.22, 0.14);
-  } catch (_) {}
-}
-// Incoming ring for the IN-APP overlay: the native ring (notification + system
-// ringtone) is skipped while the app is on screen, so the overlay must sound itself.
-// Android asks the backend, which plays the system ringtone — and refuses when a
-// native ring is already sounding (opened from the ring notification), so the two
-// never overlap. Desktop synthesizes a classic dual-tone ring.
-let inRingOn = false, inRingTimer = null, inRingNodes = null;
-function startIncomingRing() {
-  if (inRingOn) return;
-  inRingOn = true;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'ring' }).catch(() => {}); return; }
-  if (!document.hasFocus()) return; // desktop: unfocused = the native notification rings
-  try {
-    toneCtx = toneCtx || new AudioContext();
-    const cycle = () => { // 440+480 Hz, 2 s on / 4 s off
-      const t = toneCtx.currentTime + 0.05;
-      inRingNodes = [toneBeep(440, t, 2.0, 0.09), toneBeep(480, t, 2.0, 0.09)];
-    };
-    cycle();
-    inRingTimer = setInterval(cycle, 6000);
-  } catch (_) {}
-}
-function stopIncomingRing() {
-  if (!inRingOn) return;
-  inRingOn = false;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'stop' }).catch(() => {}); return; }
-  clearInterval(inRingTimer); inRingTimer = null;
-  (inRingNodes || []).forEach((g) => { try { g.disconnect(); } catch (_) {} });
-  inRingNodes = null;
-}
-
-// One frame from the backend: track(1) || w(2 BE) || h(2 BE) || I420. w=h=0 → off.
-// Tracks 1/2 are the peer; 101/102 are the local self-view preview.
-function onMediaFrame(msg) {
-  let bytes;
-  if (msg instanceof ArrayBuffer) bytes = new Uint8Array(msg);
-  else if (ArrayBuffer.isView(msg)) bytes = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
-  else bytes = Uint8Array.from(msg); // JSON array fallback
-  if (bytes.length < 5) return;
-  const track = bytes[0];
-  const w = (bytes[1] << 8) | bytes[2], h = (bytes[3] << 8) | bytes[4];
-
-  // Self-view frames are throttled and shrunk at the source and reserve nothing, so they
-  // must never be acknowledged — an ack the backend did not hand out a slot for would
-  // release somebody else's, and the flow control would let a backlog through after all.
-  if (track === 101 || track === 102) {
-    if (!w || !h || bytes.length < 5 + (w * h * 3) / 2) return;
-    if (callUi.mode !== 'connected') return;
-    const wrap = track === 101 ? $('#self-cam') : $('#self-scr');
-    wrap.querySelector('.self-note').hidden = true; // first frame — capture is live
-    tileFor(track).painter.paint(w, h, bytes.subarray(5));
-    return;
-  }
-  if (track !== 1 && track !== 2) return;
-
-  // Peer frames: the backend is holding a slot for this one and sends no more until it
-  // hears back, so every path out of here from this point acknowledges — including the
-  // ones that discard the frame. A missed ack costs a stall until it times out.
-  const ack = () => { invoke('call_frame_ack', { track }).catch(() => {}); };
-  // The track-off marker (w = h = 0) is NOT acknowledged: the backend sends it without
-  // reserving, precisely because it must never be dropped, so acking it would release a
-  // credit that a real frame is still holding and let the backlog through anyway.
-  if (!w || !h) { trackWentOff(track); return; }
-  // Frames that were already in flight when the track stopped must not resurrect the tile.
-  //
-  // The off marker is five bytes and a 1080p frame is three megabytes, and Tauri splits
-  // its channel at one kilobyte: small payloads are handed to the webview directly, large
-  // ones through an asynchronous fetch. Two delivery paths, two latencies, and the tiny
-  // marker overtakes the frames still crossing the big one. The tile hid and the next
-  // straggler unhid it, which is why a stopped share left its last frame on screen for the
-  // rest of the call. Ordering cannot be relied on here, so the off is treated as a fact
-  // about the track rather than a position in a queue.
-  if (offGuardActive(track)) { ack(); return; }
-  // Only a connected call has media. Anything arriving outside one is a straggler from
-  // the call that just ended: the frame channel is process-wide and outlives any single
-  // call, and a frame already queued on it can be delivered after the end-of-call event
-  // has been handled. Painting it would re-show the video stage over the avatar card,
-  // and it would stay that way until the next call tore it down.
-  if (callUi.mode !== 'connected') { ack(); return; }
-  const { el, painter } = tileFor(track);
-  if (bytes.length < 5 + (w * h * 3) / 2) { ack(); return; }
-  el.hidden = false;
-  lastFrameAt[track] = Date.now();
-  updateVideoStage();
-  painter.paint(w, h, bytes.subarray(5));
-  // After the paint call, not before: the point of the acknowledgement is that the
-  // webview has done the work, and asking for the next frame first would defeat it.
-  ack();
-}
-
-// (Re)bind the frame channel — called when a call starts and after webview reloads.
+// The frames themselves are painted by `onMediaFrame` (86-callstage.js).
+// (Re)bind the frame channel — called when a call starts, after webview reloads, and when
+// the backend finds the channel stuck (`media_rebind`).
 async function bindMediaChannel() {
+  if (callUi.away) return; // the call's own window has the frames
   try {
     const { Channel } = window.__TAURI__.core;
     const ch = new Channel();
     ch.onmessage = onMediaFrame;
     await invoke('call_media_channel', { channel: ch });
+    if (typeof resayRooms === 'function') resayRooms();
+    const old = callUi.channel;
     callUi.channel = ch; // keep alive
+    // Let the old channel go. A channel delivers in order and holds anything that arrives
+    // ahead of a gap; one stuck behind a lost frame would otherwise keep every frame sent
+    // into it, megabytes each, for as long as the page lives.
+    if (old && old !== ch && typeof old.cleanupCallback === 'function') old.cleanupCallback();
   } catch (e) { console.error('media channel bind failed:', e); }
 }
 
 function setCallButtons() {
   const inCall = callUi.mode === 'connected';
-  const vid = inCall && callUi.videoReady;
-  $('#call-cam').hidden = !vid;
+  // A group call offers sharing only once its own `video_ready` has come (89-groupstage.js):
+  // without it the shell answers every share command "no active call".
+  const vid = inCall && callUi.videoReady && (!callUi.group || groupShareReady());
+  // A group call shares screens only (its camera is not built yet).
+  $('#call-cam').hidden = !vid || callUi.group;
   $('#call-share').hidden = !vid;
   $('#call-cam').innerHTML = icon(callUi.cameraOn ? 'cam' : 'camoff');
   $('#call-cam').classList.toggle('on', callUi.cameraOn);
   $('#call-share').classList.toggle('on', callUi.screenOn);
-  // One screen at a time: while the peer is sharing, ours is not on offer. Greyed with
-  // a reason rather than hidden — a button that vanishes reads as a bug, and the backend
-  // refuses this case anyway (see `call_set_screen`), so the disable is there to explain
-  // the rule rather than to enforce it. Cameras are unaffected; several at once is fine.
-  const blocked = callUi.peerScr && !callUi.screenOn;
-  $('#call-share').disabled = blocked;
-  $('#call-share').setAttribute('aria-disabled', blocked ? 'true' : 'false');
-  $('#call-share').title = blocked
-    ? `${callUi.username || 'The other person'} is sharing — only one screen at a time`
-    : 'Share your screen';
+  // Both people may share at once; the button only ever says which way it goes.
+  $('#call-share').title = callUi.screenOn ? 'Stop sharing' : 'Share your screen';
   // The per-person voice menu only exists where there is one person to point at.
   if (typeof syncCallMenus === 'function') syncCallMenus();
 }
 
-// Self-view PiP: visible whenever *we* are sending video. The per-tile spinner note
-// covers the device-warmup gap (shown until the first captured frame arrives).
-function updateSelfStage() {
-  $('#self-cam').hidden = !callUi.cameraOn;
-  $('#self-scr').hidden = !callUi.screenOn;
-  const wasHidden = $('#call-self').hidden;
-  $('#call-self').hidden = !(callUi.cameraOn || callUi.screenOn);
-  // Just became visible: park it in its corner before the first paint settles.
-  if (wasHidden && !$('#call-self').hidden) placePip(false);
-}
-
-// ── Self-view PiP drag: grab it anywhere, release → snaps to the nearest corner
-// (with margins clearing the header and the control row). The corner persists
-// across calls. Drag and snap share one mechanism: a transform from the top-left,
-// so the snap is just the same transform with a transition on.
-const pip = { corner: localStorage.getItem('sona-pip-corner') || 'br', drag: null };
-function pipMargins() {
-  const wide = window.innerWidth >= 900;
-  return { side: wide ? 22 : 14, top: wide ? 84 : 76, bottom: wide ? 130 : 118 };
-}
-function placePip(animate) {
-  const el = $('#call-self');
-  if (el.hidden) return;
-  const parent = el.offsetParent || $('#callui');
-  const m = pipMargins();
-  const x = pip.corner.includes('l') ? m.side : parent.clientWidth - el.offsetWidth - m.side;
-  const y = pip.corner.includes('t') ? m.top : parent.clientHeight - el.offsetHeight - m.bottom;
-  el.classList.toggle('snap', !!animate);
-  el.classList.toggle('side-l', pip.corner.includes('l'));
-  el.style.transform = `translate(${x}px, ${y}px)`;
-}
-(() => {
-  const el = $('#call-self');
-  el.addEventListener('pointerdown', (e) => {
-    if (el.hidden) return;
-    // Fullscreen is not a picture-in-picture tile any more; dragging it would fling a
-    // full-window canvas across the screen and leave a transform behind on exit.
-    if (el.classList.contains('selffull')) return;
-    const r = el.getBoundingClientRect();
-    pip.drag = { id: e.pointerId, dx: e.clientX - r.left, dy: e.clientY - r.top };
-    el.setPointerCapture(e.pointerId);
-    el.classList.remove('snap');
-  });
-  el.addEventListener('pointermove', (e) => {
-    const d = pip.drag;
-    if (!d || e.pointerId !== d.id) return;
-    const p = (el.offsetParent || $('#callui')).getBoundingClientRect();
-    el.style.transform = `translate(${e.clientX - p.left - d.dx}px, ${e.clientY - p.top - d.dy}px)`;
-  });
-  const drop = (e) => {
-    const d = pip.drag;
-    if (!d || e.pointerId !== d.id) return;
-    pip.drag = null;
-    const p = (el.offsetParent || $('#callui')).getBoundingClientRect();
-    const r = el.getBoundingClientRect();
-    const cx = r.left + r.width / 2 - p.left;
-    const cy = r.top + r.height / 2 - p.top;
-    pip.corner = (cy < p.height / 2 ? 't' : 'b') + (cx < p.width / 2 ? 'l' : 'r');
-    try { localStorage.setItem('sona-pip-corner', pip.corner); } catch (_) {}
-    placePip(true);
-  };
-  el.addEventListener('pointerup', drop);
-  el.addEventListener('pointercancel', drop);
-  // Tiles appear/disappear and resize with the video aspect — keep the corner
-  // anchored through all of it (and through rotations/window resizes).
-  new ResizeObserver(() => { if (!pip.drag) placePip(false); }).observe(el);
-  window.addEventListener('resize', () => { if (!pip.drag) placePip(false); });
-})();
+// What we send is a tile on the stage like everything else — see updateSelfStage
+// (86-callstage.js).
 
 // Mute is shown in two places (control bar + bubble); one writer keeps them in step.
 function paintMuted(on) {
@@ -300,7 +120,8 @@ function paintCallId() {
   const name = callUi.username || '—';
   $('#call-topname').textContent = name;
   $('#call-barname').textContent = name;
-  for (const id of ['#call-avatar', '#cm-avatar', '#call-baravatar']) {
+  $('#cm-awayname').textContent = name;
+  for (const id of ['#call-avatar', '#cm-avatar', '#call-baravatar', '#cm-awayav']) {
     const av = $(id);
     av.textContent = initial(name);
     av.style.setProperty('--av-h', hue(name));
@@ -313,6 +134,7 @@ function paintCallState(html) {
   if (html !== undefined) callStateHtml = html;
   $('#call-topstate').innerHTML = callStateHtml;
   $('#call-barstate').innerHTML = callStateHtml;
+  paintMiniState(); // and the corner bubble's (81-callmini.js)
 }
 
 function showCall(mode, username) {
@@ -324,7 +146,8 @@ function showCall(mode, username) {
   paintCallId();
   // The collapse control reads as "minimise" on a desktop window and as "back" on a
   // phone, matching where the identity sits in each layout.
-  $('#call-collapse').innerHTML = icon(window.innerWidth <= 700 ? 'back' : 'pip');
+  // (A call's own window has "back to the main window" there instead: 91-callwin.js.)
+  if (!CALL_WINDOW) $('#call-collapse').innerHTML = icon(window.innerWidth <= 700 ? 'back' : 'pip');
   $('#call-accept').hidden = mode !== 'incoming';
   $('#call-mute').hidden = mode !== 'connected';
   $('#cm-mute').hidden = mode !== 'connected';
@@ -341,6 +164,8 @@ function showCall(mode, username) {
     // Sync persisted prefs into the backend on connect (a fresh process starts with
     // backend defaults, which may not match; routing resets with each audio session).
     invoke('call_set_noise_suppression', { on: nsOn() }).catch(() => {});
+    invoke('call_set_echo_cancellation', { on: ecOn() }).catch(() => {});
+    invoke('call_set_share_buffer', { ms: shareBufPref() }).catch(() => {});
     // Device pins are re-asserted the same way. Setting one it already holds is a
     // no-op in the backend, so this never rebuilds a healthy stream mid-call.
     applyAudioDevicePrefs();
@@ -350,8 +175,15 @@ function showCall(mode, username) {
       callUi.pendingRoute = null;
       invoke('call_set_route', { route: want })
         .then((r) => { callUi.routes = r; updateRouteBtn(); }).catch(() => {});
-    } else if (IS_ANDROID && callUi.speakerOn && !(callUi.routes && callUi.routes.bt)) {
+    } else if (IS_ANDROID && callUi.speakerArmed && !(callUi.routes && callUi.routes.bt)) {
+      // The loudspeaker only because the user tapped it while the call was ringing —
+      // never because of what the route happened to read at that point.
+      callUi.speakerArmed = false;
       invoke('call_set_speaker', { on: true }).catch(() => {});
+    } else if (IS_ANDROID) {
+      // Nothing was asked for: the button starts unlit, and `refreshRoutes` below
+      // lights it only if the live call really is on the loudspeaker.
+      callUi.speakerOn = false;
     }
     refreshRoutes();
   }
@@ -364,8 +196,8 @@ function showCall(mode, username) {
     wasMode === 'connected' ? callStateHtml : '0:00');
   $('#callui').classList.toggle('ringing', mode !== 'connected');
   $('#callui').classList.toggle('incoming', mode === 'incoming');
-  $('#callui').hidden = callUi.collapsed;
-  $('#callmini').hidden = !callUi.collapsed;
+  $('#callui').hidden = callUi.collapsed || callUi.away;
+  $('#callmini').hidden = !(callUi.collapsed || callUi.away);
   // Caller-side ringback while the peer's phone rings; stops the moment audio flows.
   // Callee-side in-app ringtone while the overlay shows 'incoming'; any transition
   // away (accept → connecting, decline/handled → hideCall) silences it.
@@ -373,7 +205,8 @@ function showCall(mode, username) {
   if (mode === 'incoming') startIncomingRing(); else stopIncomingRing();
   setCallButtons();
   if (mode === 'connected' && !callUi.timer) {
-    callUi.startedAt = Date.now();
+    // A call's own window opened mid-call counts from when the call began (91-callwin.js).
+    callUi.startedAt = callUi.sinceHint || Date.now();
     callUi.timer = setInterval(() => {
       // A tile whose frames stopped arriving is a tile that should not still be up.
       //
@@ -385,11 +218,19 @@ function showCall(mode, username) {
       // long has stopped, whatever the control path said or failed to say.
       reapStaleTiles();
       if (callUi.reconnecting) return; // status line shows "reconnecting…"
-      const t = mss(Math.floor((Date.now() - callUi.startedAt) / 1000));
+      const t = callLength(Math.floor((Date.now() - callUi.startedAt) / 1000));
       paintCallState(callUi.group ? `${t} · ${callUi.peers.size + 1} in call` : t);
       $('#cm-time').textContent = t;
     }, 500);
   }
+}
+
+// The running call's length as its history chip will say it: m:ss, and h:mm:ss from an hour.
+function callLength(s) {
+  s = Math.max(0, s | 0);
+  if (s < 3600) return mss(s);
+  const m = Math.floor(s / 60) % 60;
+  return Math.floor(s / 3600) + ':' + String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
 }
 
 function hideCall() {
@@ -401,8 +242,9 @@ function hideCall() {
   callUi.mode = null; callUi.username = null; callUi.timer = null;
   callUi.muted = false;
   callUi.group = false; callUi.peers = new Set();
-  callUi.reconnecting = false;
-  callUi.speakerOn = false;
+  callUi.everPeers = new Set(); callUi.leftSaid = new Set();
+  callUi.reconnecting = false; callUi.sinceHint = null;
+  callUi.speakerOn = false; callUi.speakerArmed = false;
   callUi.routes = null; callUi.pendingRoute = null;
   $('#call-speaker').classList.remove('on');
   $('#call-speaker').innerHTML = icon('vol');
@@ -411,31 +253,32 @@ function hideCall() {
   // after a hang-up would leave the app looking wedged.
   if (typeof resetCallMenus === 'function') resetCallMenus();
   closeSharePick(); // the call ended while the picker was up
+  if (typeof resetShareApps === 'function') resetShareApps();
   callUi.videoReady = false; callUi.cameraOn = false; callUi.screenOn = false;
   callUi.screenAudioOn = false; callUi.peerCam = false; callUi.peerScr = false;
   $('#call-mute').innerHTML = icon('mic');
   $('#cm-mute').innerHTML = icon('mic');
   $('#cm-mute').classList.remove('on');
   $('#cm-time').textContent = '0:00';
-  $('#cv-camera').hidden = true;
-  $('#cv-screen').hidden = true;
-  clearTiles();
-  updateVideoStage();
-  updateSelfStage();
-  $$('#call-self .self-note').forEach((n) => (n.hidden = false)); // re-arm for the next call
-  $('#callui').classList.remove('has-video');
+  resetStage(); // every tile down and every picture dropped, ours and theirs
   $('#callui').classList.remove('incoming');
   // Order matters: setCollapsed(false) puts the peer-video element back on the stage
   // before the overlay closes, so the next call starts with the DOM where it belongs.
   setCollapsed(false);
   $('#callui').hidden = true;
   $('#callmini').hidden = true;
+  // No window stays fullscreen and no call window stays open after its call (91-callwin.js).
+  if (typeof callwinGone === 'function') callwinGone();
 }
 
 $('#th-call').onclick = async () => {
   // Already in a call: the call button is the way back to it (you got here by
   // minimising it), not a second dial.
-  if (callUi.mode) { setCollapsed(false); return; }
+  if (callUi.mode) {
+    if (callUi.away) showCallWindow(); // in its own window: that window, in front
+    else setCollapsed(false);
+    return;
+  }
   if (cur.keyChanged || !cur.peer) return;
   // Overlay comes up instantly — key exchange, mic init and the room join run behind
   // this state, and the backend's "outgoing" event flips it to "ringing…".
@@ -485,7 +328,7 @@ $('#call-speaker').onclick = async () => {
     const r = callUi.routes;
     const current = callUi.pendingRoute || r.route;
     const opts = [
-      ['bluetooth', `Bluetooth — ${r.bt_name || 'headset'}`],
+      ['bluetooth', `Bluetooth — ${escapeHtml(r.bt_name || 'headset')}`], // a device's advertised name is not ours
       ['speaker', 'Loudspeaker'],
       ['earpiece', 'Phone earpiece'],
     ];
@@ -518,7 +361,7 @@ $('#call-speaker').onclick = async () => {
   const want = !callUi.speakerOn;
   callUi.speakerOn = want;
   $('#call-speaker').classList.toggle('on', want);
-  if (callUi.mode !== 'connected') return; // armed — applied when audio starts
+  if (callUi.mode !== 'connected') { callUi.speakerArmed = want; return; } // applied when audio starts
   try {
     const on = await invoke('call_set_speaker', { on: want });
     callUi.speakerOn = on;
@@ -534,6 +377,19 @@ $('#call-speaker').onclick = async () => {
 // Noise suppression (desktop: RNNoise; Android: the platform NoiseSuppressor) and
 // share-system-audio. Both persisted across calls and app restarts; on by default.
 const nsOn = () => localStorage.getItem('sona-ns') !== '0';
+// Echo cancellation (desktop microphone; Android's is the platform's and not optional).
+const ecOn = () => localStorage.getItem('sona-ec') !== '0';
+// Outbound video always adapts to the link now; the switch that once turned it off is
+// gone, so its stored choice is dropped rather than left behind.
+localStorage.removeItem('sona-adaptive');
+// How much of the *peer's* shared sound to hold back before playing it, in ms; 0 is
+// automatic. About this end's connection, so it outlives the call (unlike the share's
+// volume, which is about one share).
+const SHARE_BUF_CHOICES = [0, 150, 500, 1000];
+const shareBufPref = () => {
+  const ms = Number(localStorage.getItem('sona-sharebuf'));
+  return SHARE_BUF_CHOICES.includes(ms) ? ms : 0;
+};
 const shareAudioPref = () => localStorage.getItem('sona-sharesysaudio') !== '0';
 // One writer for the share-system-audio preference, because it is shown in two places
 // (the gear's switch and the share picker's checkbox) and changing either has to move
@@ -543,13 +399,18 @@ function setShareAudioPref(on) {
   $('#cset-shareaudio').classList.toggle('on', on);
   $('#sp-audio').classList.toggle('on', on);
   $('#sp-audio').setAttribute('aria-checked', on ? 'true' : 'false');
+  // The app list is what system audio being off looks like: show or hide it with this.
+  if (typeof syncShareApps === 'function') syncShareApps();
 }
 
 $('#call-gear').onclick = async () => {
   const pane = $('#call-settings');
   pane.hidden = !pane.hidden;
   $('#cset-ns').classList.toggle('on', nsOn());
+  $('#cset-ec').classList.toggle('on', ecOn());
+  $('#cset-ec').hidden = $('#cset-ec-hint').hidden = IS_ANDROID;
   $('#cset-shareaudio').classList.toggle('on', shareAudioPref());
+  $('#cset-sharebuf').value = String(shareBufPref());
   if (!pane.hidden) {
     // Row only where the platform can capture system audio (e.g. not macOS).
     await refreshScreenAudioAvail();
@@ -572,15 +433,31 @@ $('#call-gear').onclick = async () => {
     }[callUi.videoEncode] || 'software (CPU)';
     const via = callUi.transport === 'quic' ? 'QUIC'
       : callUi.transport === 'ws' ? 'WebSocket (fallback)' : null;
+    // And, while a share sends audio, which way that audio is taken (Windows and Linux):
+    // only the fallback, the output device, leans on the echo canceller.
+    const route = {
+      exclude: 'everything except Sona',
+      byapp: 'everything except Sona, app by app',
+      endpoint: 'output device + echo canceller',
+      apps: 'chosen apps',
+    }[callUi.shareAudioRoute];
     hw.textContent = `Video encoding: ${enc}`
       + (via ? ` · media over ${via}` : '')
       + (callUi.videoEncode === 'software' && callUi.videoEncodeWhy
-        ? ` — ${callUi.videoEncodeWhy}` : '');
+        ? ` — ${callUi.videoEncodeWhy}` : '')
+      + (callUi.screenAudioOn && route
+        ? ` · share audio: ${route}`
+          + (callUi.shareAudioWhy ? ` (${callUi.shareAudioWhy})` : '')
+        : '');
   }
+  if (typeof syncShareApps === 'function') syncShareApps();
 };
 // Tap outside the card closes the modal.
 $('#call-settings').onclick = (e) => {
-  if (e.target === $('#call-settings')) $('#call-settings').hidden = true;
+  if (e.target === $('#call-settings')) {
+    $('#call-settings').hidden = true;
+    if (typeof syncShareApps === 'function') syncShareApps();
+  }
 };
 $('#cset-ns').onclick = async () => {
   const next = !nsOn();
@@ -589,6 +466,26 @@ $('#cset-ns').onclick = async () => {
     localStorage.setItem('sona-ns', next ? '1' : '0');
     $('#cset-ns').classList.toggle('on', next);
   } catch (e) { toast(say(e), 'err'); }
+};
+$('#cset-ec').onclick = async () => {
+  const next = !ecOn();
+  try {
+    await invoke('call_set_echo_cancellation', { on: next });
+    localStorage.setItem('sona-ec', next ? '1' : '0');
+    $('#cset-ec').classList.toggle('on', next);
+  } catch (e) { toast(say(e), 'err'); }
+};
+$('#cset-sharebuf').onchange = async (e) => {
+  const want = Number(e.target.value);
+  try {
+    // The backend answers with the depth it actually set (it snaps to what it offers).
+    const ms = await invoke('call_set_share_buffer', { ms: want });
+    localStorage.setItem('sona-sharebuf', String(ms));
+    e.target.value = String(ms);
+  } catch (err) {
+    e.target.value = String(shareBufPref());
+    toast(say(err), 'err');
+  }
 };
 $('#cset-shareaudio').onclick = async () => {
   const next = !shareAudioPref();
@@ -600,6 +497,8 @@ $('#cset-shareaudio').onclick = async () => {
       callUi.screenAudioOn = next;
     } catch (e) { toast(say(e), 'err'); }
   }
+  // Off: from here the share carries the ticked apps instead, starting now.
+  if (!next && typeof pushShareApps === 'function') await pushShareApps();
 };
 
 $('#call-mute').onclick = async () => {
@@ -614,7 +513,6 @@ $('#call-cam').onclick = async () => {
   try {
     await invoke('call_set_camera', { on: next });
     callUi.cameraOn = next;
-    if (next) $('#self-cam .self-note').hidden = false; // spinner until first frame
     setCallButtons();
     updateSelfStage();
   } catch (e) { toast(say(e), 'err'); }
@@ -625,9 +523,9 @@ async function setScreenShare(on, source) {
   try {
     await invoke('call_set_screen', { on, source: source || null });
     callUi.screenOn = on;
+    if (typeof shareAppsUnsent === 'function') shareAppsUnsent();
     callUi.screenAudioOn = false; // backend clears audio with the share
     if (on) {
-      $('#self-scr .self-note').hidden = false;
       // System audio rides the share per the preference the picker just confirmed.
       // Ordering is audio *after* share on purpose: the gap direction is silence,
       // never a leak (and on Android the bridge attaches capture once the projection
@@ -637,11 +535,24 @@ async function setScreenShare(on, source) {
           await invoke('call_set_screen_audio', { on: true });
           callUi.screenAudioOn = true;
         } catch (e) { toast(say(e), 'err'); }
+      } else if (typeof pushShareApps === 'function') {
+        // System audio off: the apps ticked in the picker, and only those.
+        await pushShareApps();
       }
     }
     setCallButtons();
     updateSelfStage();
   } catch (e) { toast(say(e), 'err'); }
+}
+
+// The window we were sharing was closed. The backend has already stopped sending it (and
+// will not substitute the desktop); take the track down like a manual stop. A `reason`
+// says when it was something else (e.g. Android's consent declined).
+function shareLost(p) {
+  if (!callUi.screenOn) return;
+  setScreenShare(false);
+  toast(p.reason === 'declined' ? 'Screen share was not allowed'
+    : p.reason ? 'Screen share ended' : 'Screen share ended — the shared window was closed');
 }
 
 // Group-call events drive the same overlay in voice-only mode. Connectivity is
@@ -661,23 +572,42 @@ function onGroupCallEvent(ev) {
       break;
     case 'outgoing':
       callUi.group = true;
-      showCall('outgoing', p.name);
+      // Getting into the group's running call (90-groupcall.js): nobody is rung.
+      if (p.rejoin) groupJoining(p.name);
+      else showCall('outgoing', p.name);
       break;
+    case 'rejoin_over': groupRejoinOver(); break;
+    case 'running': groupRunning(p); break;
     case 'peer_connected':
       callUi.peers.add(p.username);
+      callUi.everPeers.add(p.username);
+      callUi.leftSaid.delete(p.username);
       if (callUi.mode !== 'connected') showCall('connected');
+      groupPeerChanged(p);
       break;
     case 'peer_left':
     case 'peer_declined':
       if (p.username) callUi.peers.delete(p.username);
-      if (p.kind === 'peer_declined' && callUi.mode) toast(`${p.username || 'Someone'} declined`);
+      sayLeftOrDeclined(p);
+      groupPeerChanged(p);
       break;
+    // Screen sharing in a group call (89-groupstage.js). A shell that never says
+    // `video_ready` leaves the call voice-only, exactly as before.
+    case 'video_ready':
+    case 'member_stream':
+    case 'share_reach':
+    case 'media_rebind':
+      if (callUi.group && callUi.mode) onGroupStageEvent(p);
+      break;
+    case 'share_lost': if (callUi.group && !callUi.away) shareLost(p); break;
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
     case 'no_answer': toast('No one answered'); hideCall(); break;
     case 'missed': if (callUi.mode === 'incoming') { toast('Missed group call'); hideCall(); } break;
     case 'handled': if (handledClosesUi()) { toast(handledText(p)); hideCall(); } break;
-    case 'ended': if (callUi.group) { toast('Call ended'); hideCall(); } break;
+    case 'ended': if (callUi.group) { toast(p.error ? String(p.error) : 'Call ended', p.error ? 'err' : undefined); hideCall(); } break;
+    // Another of our devices joined the call: it has it now (90-groupcall.js).
+    case 'moved': groupMoved(); break;
   }
 }
 
@@ -691,18 +621,28 @@ function onCallEvent(ev) {
   switch (p.kind) {
     case 'incoming': showCall('incoming', p.username); break;
     case 'outgoing': showCall('outgoing', p.username); bindMediaChannel(); break;
-    case 'connected':
+    case 'connected': {
+      const wasReconnecting = callUi.reconnecting;
       callUi.reconnecting = false;
       showCall('connected');
       bindMediaChannel();
+      // A dropped call is back: show what it is sending, as the backend has it.
+      if (wasReconnecting) resyncSwitches();
       break;
+    }
     // Media leg dropped; the backend is silently resuming. Keep the overlay (and the
     // running timer) — only the status line changes until 'connected' lands again.
     case 'reconnecting':
       callUi.reconnecting = true;
+      // The peer's tiles go down with the leg; what the user was watching (and whether
+      // fullscreen) is remembered so the resumed stream comes back where they had it.
+      stageReconnecting();
       if (!callUi.mode) showCall('connecting', p.username);
       paintCallState('<span class="spinner-sm"></span> reconnecting…');
       break;
+    // The backend sees frames going in and nothing coming back: the channel is stuck (a
+    // frame lost in delivery holds every later one back). A fresh channel clears it.
+    case 'media_rebind': if (callUi.mode) bindMediaChannel(); break;
     case 'video_ready': callUi.videoReady = !!p.ready; refreshScreenAudioAvail(); break;
     case 'peer_track': {
       if (p.track === 'camera') callUi.peerCam = !!p.on;
@@ -715,10 +655,18 @@ function onCallEvent(ev) {
         if (p.on) trackCameOn(id);
         else trackWentOff(id);
       }
-      // The share button's enabled state follows the peer's screen track.
-      if (p.track === 'screen') setCallButtons();
       break;
     }
+    // Our share stopped by itself (see shareLost). With the call in its own window, that
+    // window turns the button off and says so — not both.
+    case 'share_lost': if (!callUi.away) shareLost(p); break;
+    // The camera could not be opened (permission refused, the device busy or gone).
+    case 'camera_lost':
+      if (callUi.cameraOn && !callUi.away) {
+        $('#call-cam').click();
+        toast(p.reason === 'declined' ? 'Camera access was not allowed' : 'Camera stopped');
+      }
+      break;
     // Answered via the headset button while the incoming overlay was up.
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
@@ -729,7 +677,11 @@ function onCallEvent(ev) {
     case 'handled': if (handledClosesUi()) { toast(handledText(p)); hideCall(); } break;
     // An answer is held over the keyguard and the OS can check nobody: ask for Sona's own.
     case 'unlock_credential': promptAnswerCredential(); break;
-    case 'ended': toast('Call ended'); hideCall(); break;
+    // Both ends say the same when a dropped call could not be got back in its window.
+    case 'ended':
+      toast(p.reason === 'connection_lost' ? 'Call ended — connection lost' : 'Call ended');
+      hideCall();
+      break;
   }
 }
 
@@ -745,13 +697,20 @@ async function resyncCall() {
       callUi.screenAudioAvail = !!st.active.screen_audio_available;
       callUi.videoEncode = st.active.video_encode || 'idle';
       callUi.videoEncodeWhy = st.active.video_encode_why || null;
+      callUi.shareAudioRoute = st.active.share_audio_route || 'off';
+      callUi.shareAudioWhy = st.active.share_audio_why || null;
       callUi.transport = st.active.transport || null;
       callUi.peerCam = !!st.active.peer_camera;
       callUi.peerScr = !!st.active.peer_screen;
-      showCall(st.active.connected ? 'connected' : 'outgoing', st.active.username);
-      updateSelfStage();
-      if (st.active.muted) paintMuted(true);
+      showCall(st.active.connected ? 'connected' : st.active.reconnecting ? 'connecting' : 'outgoing',
+        st.active.username);
+      applyCallSwitches(st.active);
       bindMediaChannel(); // frames resume painting after a reload
+      // A resume in its room, waiting for the other end to come back: still reconnecting.
+      if (st.active.reconnecting) {
+        callUi.reconnecting = true;
+        paintCallState('<span class="spinner-sm"></span> reconnecting…');
+      }
     } else if (st.incoming) {
       showCall('incoming', st.incoming.username);
     } else if (st.claiming) {
@@ -760,11 +719,16 @@ async function resyncCall() {
       callUi.reconnecting = true;
       showCall('connecting', st.reconnecting.username);
       paintCallState('<span class="spinner-sm"></span> reconnecting…');
+      // The dropped call keeps what it was sending, and resumes sending it.
+      applyCallSwitches(st.reconnecting);
     } else if (st.group_active) {
       callUi.group = true;
       callUi.peers = new Set(st.group_active.peers || []);
-      showCall(callUi.peers.size ? 'connected' : 'outgoing', st.group_active.name);
+      callUi.everPeers = new Set(callUi.peers);
+      if (callUi.peers.size || !st.group_active.joining) showCall(callUi.peers.size ? 'connected' : 'outgoing', st.group_active.name);
+      else groupJoining(st.group_active.name);
       if (st.group_active.muted) paintMuted(true);
+      resyncGroupStage(st.group_active); // shares, if the call carries them
     } else if (st.group_incoming) {
       callUi.group = true;
       showCall('incoming', st.group_incoming.name);
@@ -778,6 +742,27 @@ async function resyncCall() {
     // usually sent before anything is listening — reading it here is what makes the request
     // survive a cold start.
     if (st.unlock_credential) promptAnswerCredential();
+    // A reload while the call is out in a window of its own: it stays there (91-callwin.js).
+    if (typeof callwinResync === 'function') callwinResync();
+  } catch (_) {}
+}
+
+// What the backend says the call is sending is what the buttons and our own tiles show —
+// after a reload, while a dropped call reconnects, once it is back. The page must never
+// disagree with the engine about what goes out: a reload during "reconnecting…" used to
+// paint every switch off while the resumed call went on sending camera and screen.
+function applyCallSwitches(sw) {
+  callUi.cameraOn = !!sw.camera_on;
+  callUi.screenOn = !!sw.screen_on;
+  callUi.screenAudioOn = !!sw.screen_audio_on;
+  paintMuted(!!sw.muted);
+  setCallButtons();
+  updateSelfStage();
+}
+async function resyncSwitches() {
+  try {
+    const st = await invoke('call_status');
+    if (st.active && !callUi.group) applyCallSwitches(st.active);
   } catch (_) {}
 }
 
@@ -785,16 +770,14 @@ async function resyncCall() {
 async function refreshScreenAudioAvail() {
   try {
     const st = await invoke('call_status');
-    callUi.screenAudioAvail = !!(st.active && st.active.screen_audio_available);
-    // Re-read who is sharing from the backend, which holds the authoritative flag: the
-    // `peer_track` event that normally maintains it can be missed, and the consequence of
-    // a stale copy is an enabled share button the backend then refuses — a dead-feeling
-    // button with an error toast instead of a greyed-out one that explains itself.
-    callUi.peerScr = !!(st.active && st.active.peer_screen);
-    callUi.peerCam = !!(st.active && st.active.peer_camera);
-    callUi.videoEncode = (st.active && st.active.video_encode) || 'idle';
-    callUi.videoEncodeWhy = (st.active && st.active.video_encode_why) || null;
-    callUi.transport = (st.active && st.active.transport) || null;
+    // A group call that carries shares answers the same questions about itself.
+    const a = st.active || (callUi.group ? st.group_active : null);
+    callUi.screenAudioAvail = !!(a && a.screen_audio_available);
+    callUi.videoEncode = (a && a.video_encode) || 'idle';
+    callUi.videoEncodeWhy = (a && a.video_encode_why) || null;
+    callUi.shareAudioRoute = (a && a.share_audio_route) || 'off';
+    callUi.shareAudioWhy = (a && a.share_audio_why) || null;
+    callUi.transport = (a && a.transport) || null;
   } catch (_) {}
   setCallButtons();
 }
@@ -833,6 +816,13 @@ window.addEventListener('focus', () => {
   else markSeen();
 });
 (async () => {
+  // Nothing is registered until the whole page has run. These handlers reach into files
+  // loaded after this one (the call stage is 86-callstage.js), and the scripts are fetched
+  // one by one: on a reload mid-call an event could be delivered in the gap between two of
+  // them and land in a handler whose helpers do not exist yet.
+  if (document.readyState === 'loading') {
+    await new Promise((r) => document.addEventListener('DOMContentLoaded', r, { once: true }));
+  }
   try {
     await listen('conn', (ev) => {
       const up = !!ev.payload;

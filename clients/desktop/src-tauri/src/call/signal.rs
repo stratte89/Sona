@@ -51,24 +51,43 @@ pub(crate) async fn handle_call_signal(
             resume_of,
         } => {
             let mut s = inner.lock().await;
-            if !valid_offer_shape(
+            // Each check reported separately, like the claim path (E-14). An offer refused
+            // here is a call that never rings, and it used to be refused in silence: the
+            // callee's log said nothing at all, on the one device where the cause was
+            // visible. That is how a clock a few seconds out went undiagnosed — the
+            // deadline check below is the one it trips.
+            let now = now_secs();
+            let shape_ok = valid_offer_shape(
                 &[&call_instance_id, &offer_id],
                 &call_id,
                 &key_b64,
                 created_at,
                 ring_expires_at,
                 expires_at,
-                now_secs(),
-            ) || (!resume_of.is_empty() && !client_core::callstate::valid_call_id(&resume_of))
-                || !verified_sender_route(
-                    client,
-                    &s.history,
-                    &sender_username,
-                    &sender_identity_key,
-                    &caller_device_id,
-                    &reply_to_mailbox,
-                )
-            {
+                now,
+            );
+            let resume_ok =
+                resume_of.is_empty() || client_core::callstate::valid_call_id(&resume_of);
+            let route_ok = verified_sender_route(
+                client,
+                &s.history,
+                &sender_username,
+                &sender_identity_key,
+                &caller_device_id,
+                &reply_to_mailbox,
+            );
+            if !shape_ok || !resume_ok || !route_ok {
+                crate::diag!(
+                    "[call] offer REFUSED — well_formed_and_timely={shape_ok} (created {}s \
+                     ago, ring ends in {}s, signal expires in {}s, by this device's clock \
+                     after conversion; clock offset to relay {}s) resume_ok={resume_ok} \
+                     verified_sender_route={route_ok} (roster_pinned={})",
+                    now as i64 - created_at as i64,
+                    ring_expires_at as i64 - now as i64,
+                    expires_at as i64 - now as i64,
+                    client_core::relayclock::offset_secs(),
+                    s.history.pinned_roster(&sender_username).is_some(),
+                );
                 return;
             }
             // A reconnect-marked offer NEVER rings and is never declined: it either
@@ -76,31 +95,34 @@ pub(crate) async fn handle_call_signal(
             // device only — or it is silently dropped (this device wasn't in that
             // call: another of our devices was, or the call is long gone).
             if !resume_of.is_empty() {
-                let matches = s.reconnect.as_ref().is_some_and(|r| {
-                    r.old_call_id == resume_of
-                        && r.call_instance_id == call_instance_id
-                        && same_peer(&s.history, &sender_identity_key, &r.peer_key)
-                });
-                if !matches {
+                // The device that was in the call, exactly, and a room this device has never
+                // been in: see [`take_for_resume`].
+                let Some(mut rc) = take_for_resume(
+                    &mut s,
+                    &ResumeOffer {
+                        sender_identity_key: &sender_identity_key,
+                        call_instance_id: &call_instance_id,
+                        offer_id: &offer_id,
+                        call_id: &call_id,
+                        resume_of: &resume_of,
+                        created_at,
+                        expires_at,
+                    },
+                ) else {
                     return;
-                }
-                match s.calls().registry.receive_resume(
-                    &call_instance_id,
-                    &offer_id,
-                    created_at,
-                    expires_at,
-                    now_secs(),
-                ) {
-                    client_core::callstate::ResumeDecision::Accepted
-                    | client_core::callstate::ResumeDecision::Duplicate => {}
-                    client_core::callstate::ResumeDecision::Suppressed(_)
-                    | client_core::callstate::ResumeDecision::Expired
-                    | client_core::callstate::ResumeDecision::Invalid
-                    | client_core::callstate::ResumeDecision::Stale
-                    | client_core::callstate::ResumeDecision::Missing => return,
-                }
-                let rc = s.reconnect.take().expect("checked above");
+                };
                 let peer_media2 = client_core::media::peer_supports_media2(&caps);
+                rc.peer_resumes |= client_core::media::peer_holds_resumes(&caps);
+                let (ring_handle, peer_username, peer_key, deadline) = (
+                    rc.ring_handle.clone(),
+                    rc.peer_username.clone(),
+                    rc.peer_key.clone(),
+                    rc.deadline,
+                );
+                // The dropped call's switches: the resumed session starts muted if the user
+                // was, sharing if they were — and the call waits in `resuming` while it
+                // joins, still the account's one call and still answering its buttons.
+                let toggles = begin_resume(&mut s, rc, &call_id);
                 // Joining the resumed room is a network wait: release the lock for it.
                 drop(s);
                 if spawn_call(
@@ -108,29 +130,29 @@ pub(crate) async fn handle_call_signal(
                     client,
                     call_instance_id,
                     offer_id,
-                    rc.ring_handle.clone(),
+                    ring_handle,
                     call_id.clone(),
                     key_b64,
-                    rc.peer_username,
-                    rc.peer_key.clone(),
+                    peer_username,
+                    peer_key,
                     reply_to_mailbox,
                     false,
                     peer_media2,
                     1,
+                    Setup::Resume(toggles, deadline),
                 )
                 .await
                 .is_err()
                 {
-                    let mut s = inner.lock().await;
-                    log_call_event(
-                        &mut s,
-                        &rc.peer_key,
-                        &call_end_label("Call", false, rc.connected_at),
-                    );
-                    eng().emit("call", serde_json::json!({ "kind": "ended" }));
+                    // Inside the window, back to waiting for the next copy of the offer;
+                    // past it, the call is over — the system call ended and the peer told
+                    // (this path used to leave the first up, A-17, and the second waiting
+                    // out its window).
+                    resume_did_not_join(client, &mut *inner.lock().await, &call_id);
                     return;
                 }
-                // Resumed session: keep the original connect time for the history chip.
+                // The resumed session runs on the dropped call's clock (`spawn_call`); it
+                // answers the device that offered it.
                 if let Some(c) = inner
                     .lock()
                     .await
@@ -138,11 +160,8 @@ pub(crate) async fn handle_call_signal(
                     .as_mut()
                     .filter(|c| c.call_id == call_id)
                 {
-                    c.connected_at
-                        .store(rc.connected_at, std::sync::atomic::Ordering::Relaxed);
                     c.peer_device_key = sender_identity_key;
                 }
-                spawn_reconnect_window(inner.clone(), call_id);
                 return;
             }
             let retention = call_retention_secs(&s);
@@ -163,11 +182,21 @@ pub(crate) async fn handle_call_signal(
             match decision {
                 client_core::callstate::OfferDecision::Ring => {}
                 client_core::callstate::OfferDecision::Duplicate if adopted.is_some() => {}
-                client_core::callstate::OfferDecision::Duplicate
-                | client_core::callstate::OfferDecision::Suppressed(_)
+                // The same ring arriving twice (direct copy + fan copy) is the ordinary
+                // case and says nothing.
+                client_core::callstate::OfferDecision::Duplicate => return,
+                refused @ (client_core::callstate::OfferDecision::Suppressed(_)
                 | client_core::callstate::OfferDecision::Expired
                 | client_core::callstate::OfferDecision::Invalid
-                | client_core::callstate::OfferDecision::Capacity => return,
+                | client_core::callstate::OfferDecision::Capacity) => {
+                    crate::diag!(
+                        "[call] offer NOT RUNG: {refused:?} (created {}s ago, ring ends in \
+                         {}s by this device's clock)",
+                        now_secs() as i64 - created_at as i64,
+                        ring_expires_at as i64 - now_secs() as i64,
+                    );
+                    return;
+                }
             }
             // Opaque, single-use, and never the media room id: this is what the
             // notification, the Telecom call, and every cancellation are keyed by.
@@ -219,6 +248,12 @@ pub(crate) async fn handle_call_signal(
                 expires_at,
                 caps,
             });
+            // The one line that says an offer arrived *and* was accepted. Its absence used
+            // to be indistinguishable from the offer never reaching this device at all.
+            crate::diag!(
+                "[call] incoming call: ringing for {}s",
+                ring_expires_at.saturating_sub(now_secs())
+            );
             eng().emit(
                 "call",
                 serde_json::json!({ "kind": "incoming", "username": username }),
@@ -295,6 +330,14 @@ pub(crate) async fn handle_call_signal(
         } => {
             let mut s = inner.lock().await;
             if !client_core::callstate::valid_control_expiry(expires_at, now_secs()) {
+                // The callee's half of the same failure the claim path reports: a winner
+                // refused here leaves this device on "connecting" until its claim expires.
+                crate::diag!(
+                    "[call] winner REFUSED: its expiry is {}s from this device's now \
+                     (clock offset to relay {}s)",
+                    expires_at as i64 - now_secs() as i64,
+                    client_core::relayclock::offset_secs()
+                );
                 return;
             }
             let my_device_id = s.history.self_device_id();
@@ -331,27 +374,37 @@ pub(crate) async fn handle_call_signal(
                 }) else {
                     return;
                 };
-                let offer = pending.offer;
                 let _ = s.calls().registry.transition(
                     &call_instance_id,
                     &offer_id,
                     client_core::callstate::CallPhase::Winner,
                     now_secs(),
                 );
+                let offer = &pending.offer;
                 let peer_media2 = client_core::media::peer_supports_media2(&offer.caps);
+                let peer_resumes = client_core::media::peer_holds_resumes(&offer.caps);
                 // We won: join the room with the lock released, then take it back to
                 // install the call and tell our siblings to stop ringing.
                 //
-                // The claim has been taken out of `s.claiming`, so nothing but this task
-                // holds the ring handle any more, and `spawn_call` installs `s.call` only on
-                // success — its `Err` is the proof that this device gave up, and the system
-                // call the ring created has to go with it or the next `addCall` meets an
-                // occupied slot.
+                // The won claim waits in `answering` while the room is joined: the call is
+                // the account's (busy to anything else), and a hang-up — the in-call
+                // button, Telecom's End — or the vault locking meanwhile ends it there and
+                // then, rather than finding nothing and letting the call come up anyway.
+                // `spawn_call` installs `s.call` only by taking the claim back out, so its
+                // `Err` with the claim still here is the proof that this device gave up, and
+                // the system call the ring created has to go with it or the next `addCall`
+                // meets an occupied slot.
                 let ring_handle = offer.ring_handle.clone();
-                // Kept back from the move below, so a failed setup can tell the caller. See
-                // the `is_err` branch.
+                // Kept back, so a failed setup can tell the caller. See the `is_err` branch.
                 let caller_key = offer.peer_key.clone();
                 let caller_mailbox = offer.caller_reply_to_mailbox.clone();
+                let (room, key_b64, username, peer_key) = (
+                    offer.call_id.clone(),
+                    offer.key_b64.clone(),
+                    offer.username.clone(),
+                    offer.peer_key.clone(),
+                );
+                s.answering = Some(pending);
                 drop(s);
                 if spawn_call(
                     inner,
@@ -359,19 +412,29 @@ pub(crate) async fn handle_call_signal(
                     call_instance_id.clone(),
                     offer_id.clone(),
                     ring_handle.clone(),
-                    offer.call_id,
-                    offer.key_b64,
-                    offer.username,
-                    offer.peer_key,
-                    offer.caller_reply_to_mailbox,
+                    room,
+                    key_b64,
+                    username,
+                    peer_key,
+                    caller_mailbox.clone(),
                     false,
                     peer_media2,
                     1,
+                    Setup::Answer { peer_resumes },
                 )
                 .await
                 .is_err()
                 {
                     let mut s = inner.lock().await;
+                    if s.answering
+                        .take_if(|a| a.offer.call_instance_id == call_instance_id)
+                        .is_none()
+                    {
+                        // A hang-up, Telecom's End or the vault locking took the answered
+                        // call while it joined, and ended it — the caller was told there,
+                        // with the terminal a hang-up sends. Nothing more to say.
+                        return;
+                    }
                     record_call_terminal(
                         &mut s,
                         &call_instance_id,
@@ -500,7 +563,7 @@ pub(crate) async fn handle_call_signal(
                         &offer_id,
                         client_core::callstate::CallTerminalReason::Busy,
                     );
-                    log_call_event(&mut s, &call.peer_key, &call_end_label("Call", true, 0));
+                    log_call_end(&mut s, &call.peer_key, true, &call.clock);
                     eng().emit("call", serde_json::json!({ "kind": "no_answer" }));
                 }
             }
@@ -538,6 +601,7 @@ pub(crate) async fn handle_call_signal(
                 .or_else(|| {
                     s.reconnect
                         .as_ref()
+                        .or(s.resuming.as_ref().map(|r| &r.rc))
                         .filter(|reconnect| reconnect.call_instance_id == call_instance_id)
                         .map(|reconnect| {
                             (reconnect.peer_key.clone(), reconnect.peer_username.clone())
@@ -590,13 +654,14 @@ pub(crate) fn end_local_call_state(
     call_instance_id: &str,
     terminal: client_core::callstate::CallTerminalReason,
 ) {
+    use client_core::callstate::CallTerminalReason::TransportError;
     // A call ending logged **nothing**, anywhere, which is the hole the 2026-08-01 round
     // fell into: the caller's own log went silent between placing a call and refusing the
     // answer to it, so "who ended this, and which of my states was holding it" could not be
     // asked at all. E-14 gave the *claim* path this treatment and stopped there.
     crate::diag!(
         "[call] ending local call state ({terminal:?}) — holds: call={} incoming={} \
-         claiming={} reconnect={}",
+         claiming={} reconnect={} resuming={}",
         s.call
             .as_ref()
             .is_some_and(|c| c.call_instance_id == call_instance_id),
@@ -609,6 +674,9 @@ pub(crate) fn end_local_call_state(
         s.reconnect
             .as_ref()
             .is_some_and(|r| r.call_instance_id == call_instance_id),
+        s.resuming
+            .as_ref()
+            .is_some_and(|r| r.rc.call_instance_id == call_instance_id),
     );
     if let Some(call) = s
         .call
@@ -619,23 +687,24 @@ pub(crate) fn end_local_call_state(
         // the platform's call log is user-visible, and "answered on another
         // device" is not "rejected here".
         eng().end_system_call(&call.ring_handle, disconnect_cause(terminal));
-        log_call_event(
-            s,
-            &call.peer_key,
-            &call_end_label(
-                "Call",
-                call.caller,
-                call.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-            ),
-        );
-        eng().emit("call", serde_json::json!({ "kind": "ended" }));
+        log_call_end(s, &call.peer_key, call.caller, &call.clock);
+        eng().emit("call", ended_event(terminal == TransportError));
     } else if let Some(offer) = s
         .incoming
         .take_if(|offer| offer.call_instance_id == call_instance_id)
     {
         let name = ring_title(s, &offer.username);
         eng().cancel_ring(&offer.ring_handle, &name);
-        if terminal == client_core::callstate::CallTerminalReason::CallerCancelled {
+        // The caller hung up, its ring ran out (`expired`: it reaches a device still ringing
+        // whose own timer is behind the caller's), or its call failed while it rang
+        // (`transport_error`) — each a ring nobody here answered, the same missed call this
+        // device's own ring timer records (and `cancel_ring` has just posted).
+        if matches!(
+            terminal,
+            client_core::callstate::CallTerminalReason::CallerCancelled
+                | client_core::callstate::CallTerminalReason::Expired
+                | client_core::callstate::CallTerminalReason::TransportError
+        ) {
             log_call_event(s, &offer.peer_key, "📞 Missed call");
             eng().emit("call", serde_json::json!({ "kind": "missed" }));
         } else {
@@ -654,14 +723,17 @@ pub(crate) fn end_local_call_state(
     } else if let Some(rc) = s
         .reconnect
         .take_if(|reconnect| reconnect.call_instance_id == call_instance_id)
+        .or_else(|| {
+            // Or joining its resume: the session coming up finds it gone and stands down.
+            s.resuming
+                .take_if(|r| r.rc.call_instance_id == call_instance_id)
+                .map(|r| r.rc)
+        })
     {
         eng().end_system_call(&rc.ring_handle, disconnect_cause(terminal));
-        // The drop was actually the peer hanging up — end, don't resume.
-        log_call_event(
-            s,
-            &rc.peer_key,
-            &call_end_label("Call", true, rc.connected_at),
-        );
-        eng().emit("call", serde_json::json!({ "kind": "ended" }));
+        // The drop was actually the peer hanging up — end, don't resume. (Or the peer gave
+        // up on getting it back: "connection lost", as it says itself.)
+        log_call_end(s, &rc.peer_key, rc.caller, &rc.clock);
+        eng().emit("call", ended_event(terminal == TransportError));
     }
 }

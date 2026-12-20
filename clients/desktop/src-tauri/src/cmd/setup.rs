@@ -75,6 +75,8 @@ pub async fn fetch_kt_pubkey(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
+    // Before anything leaves the machine: this request already carries the access token.
+    crate::cmd::relay_url::check(&base_url)?;
     // Honor an already-configured SOCKS proxy: the bootstrap fetch happening outside
     // Tor would leak the relay hostname and the user's IP before the pin is even set.
     let proxy = state.inner.lock().await.prefs.socks_proxy.clone();
@@ -82,6 +84,10 @@ pub async fn fetch_kt_pubkey(
         .await
         .map_err(|e| e.to_string())
 }
+
+/// The proxy setting an onion relay gets when none was chosen: Tor's default SOCKS
+/// port (the `tor` daemon, and Orbot on Android), in the form the Settings field shows.
+const TOR_PROXY_SETTING: &str = "socks5://127.0.0.1:9050";
 
 /// Point the app at a relay and pin its KT public key. Persists `config.json` and builds
 /// the client. Derives the WebSocket URL from the base URL.
@@ -100,6 +106,7 @@ pub async fn configure(
     if base_url.is_empty() || pinned_kt_key.is_empty() {
         return Err("relay URL and pinned KT key are both required".into());
     }
+    crate::cmd::relay_url::check(&base_url)?;
     let ws_url = base_url
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1)
@@ -111,17 +118,35 @@ pub async fn configure(
         access_token: access_token.clone(),
     };
     let mut s = state.inner.lock().await;
+    // An onion relay is only reachable through Tor. The client would route it there
+    // regardless (`client_core::TOR_DEFAULT_PROXY`), but making it the *setting* does
+    // two things that matters to someone who picked an onion relay to hide their
+    // address: it is visible and editable in Settings rather than implicit, and the
+    // rest of the app's traffic — the update check, which talks to a different host —
+    // follows it instead of going out directly.
+    if client_core::is_onion_url(&base_url) && s.prefs.socks_proxy.is_none() {
+        s.prefs.socks_proxy = Some(TOR_PROXY_SETTING.to_string());
+        s.save_prefs()?;
+    }
     // Owner-only: this carries the relay's shared access token (SP-15).
     crate::privfile::write_private(
         &s.config_path(),
         &serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    // What the old client still waits to post gives up instead of going out the old way.
+    if let Some(old) = s.client.take() {
+        old.retire();
+    }
     s.client = Some(Arc::new(
         Client::with_access_token(base_url, ws_url, pinned_kt_key, access_token)
             .with_proxy(s.prefs.socks_proxy.clone()),
     ));
     s.config = Some(cfg);
+    // What the last relay answered says nothing about this one.
+    if s.prefs.relay_multi_device.take().is_some() {
+        s.save_prefs()?;
+    }
     Ok(())
 }
 
@@ -157,9 +182,26 @@ pub async fn set_socks_proxy(
         }
     }
     let mut s = state.inner.lock().await;
+    // Turning the proxy off under an onion relay would not make the relay reachable —
+    // it would only take the update check (and anything else that follows this
+    // setting) off Tor while the relay traffic stays on it. Say so instead.
+    if proxy.is_none()
+        && s.config
+            .as_ref()
+            .is_some_and(|c| client_core::is_onion_url(&c.base_url))
+    {
+        return Err(
+            "this relay is a .onion address and can only be reached through Tor —              change the proxy address instead of turning it off"
+                .into(),
+        );
+    }
     s.prefs.socks_proxy = proxy;
     s.save_prefs()?;
     if let Some(cfg) = s.config.clone() {
+        // Nothing still waiting may go out around (or through) the proxy as it was.
+        if let Some(old) = s.client.take() {
+            old.retire();
+        }
         s.client = Some(Arc::new(
             Client::with_access_token(
                 cfg.base_url,
@@ -207,7 +249,10 @@ pub async fn create_account(
         .await
         .map_err(|e| e.to_string())?;
     crate::diag!("[create] registered");
-    s.multi_device = detect_capabilities(&client).await;
+    match super::unlock_steps::probe_multi_device(&client).await {
+        Some(multi) => super::unlock_steps::remember_multi_device(&mut s, multi),
+        None => s.multi_device = false,
+    }
     let id = account.account_id().to_string();
     let my_key = account.ratchet_ref().identity_key();
     s.account = Some(account);
@@ -240,7 +285,7 @@ pub(crate) async fn finish_unlock(
     s: &mut Session,
     account: Account,
 ) -> Result<String, String> {
-    let id = install_unlocked_account(s, account).await?;
+    let id = install_unlocked_account(inner, s, account).await?;
     spawn_subscriber(inner, s);
     // Delivery mode C+P / P: (re-)register the push endpoint — idempotent upsert, and
     // it self-heals a rotated FCM token (§6.4 token lifecycle).
@@ -304,21 +349,33 @@ pub(crate) async fn finish_unlock(
     Ok(id)
 }
 
+/// The longest one network step of an unlock may take (see [`super::unlock_steps`]).
+#[cfg(not(test))]
+pub(crate) const UNLOCK_STEP: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+pub(crate) const UNLOCK_STEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(crate) fn unlock_step_late(what: &str) {
+    crate::diag!(
+        "[unlock] the relay did not answer ({what}) within {UNLOCK_STEP:?}: left for later"
+    );
+}
+
 /// The delivery-agnostic half of an unlock: load + install history and the account,
-/// top up keys, persist. Shared by the interactive unlock paths (which then start the
-/// full subscriber) and the headless push drain (which starts a drain loop instead).
+/// persist. Shared by the interactive unlock paths (which then start the full subscriber)
+/// and the headless push drain (which starts a drain loop instead). Waits on no network:
+/// the relay's steps (capabilities, self-audit, key top-up) run beside the unlock, off the
+/// session lock ([`super::unlock_steps`]).
 pub(crate) async fn install_unlocked_account(
+    inner: &Arc<Mutex<Session>>,
     s: &mut Session,
-    mut account: Account,
+    account: Account,
 ) -> Result<String, String> {
     // Load encrypted history (fail-soft to empty on a bad/missing blob).
     let mut history = match std::fs::read(s.history_path()) {
         Ok(hist_blob) => History::open(&account.data_key(), &hist_blob),
         Err(_) => History::new(),
     };
-    // Heal any thread that drifted into self-sync arrival order on an older build; new
-    // messages stay ordered on insert. One-time, cheap on already-ordered threads.
-    history.normalize_message_order();
     // On the primary (which includes every single-device account) our own identity key IS
     // the account primary key. Seed it so History::apply can recognize "us" in a group
     // epoch (kick/re-add detection) without waiting for a multi-device selfsync to run —
@@ -327,32 +384,12 @@ pub(crate) async fn install_unlocked_account(
         history.set_self_primary_key(&account.ratchet_ref().identity_key());
     }
     let id = account.account_id().to_string();
-    // Best-effort key top-up so peers can keep starting sessions with us, plus a
-    // capability probe (multi-device gating). A linked device tops up its DEVICE mailbox.
-    if let Some(client) = s.client.clone() {
-        s.multi_device = detect_capabilities(&client).await;
-        if history.is_primary_device() {
-            // Self-heal a relay that lost our binding (e.g. a non-persistent relay
-            // restarted): the vault outlives the relay's KT log, and without the
-            // binding nobody can discover us and the self-audit reads "not
-            // registered". register() is idempotent for a name we own (and reclaims
-            // through a release), so this is safe to run opportunistically.
-            if matches!(
-                client.audit_own_key(&account, &history).await,
-                Ok(client_core::AuditOutcome::NotRegistered)
-            ) {
-                let _ = client.register(&mut account, 20).await;
-            }
-            let _ = client.replenish_own_keys(&mut account, 20).await;
-        } else {
-            let username = account.account_id().to_string();
-            let _ = client
-                .replenish_device_keys(&mut account, &username, &history.self_device_id(), 20)
-                .await;
-        }
-    }
     s.account = Some(account);
     s.history = history;
+    s.unlock_seq = s.unlock_seq.wrapping_add(1);
+    // How everything is sent depends on it: the relay's last answer, or (none kept yet) a
+    // bounded ask.
+    super::unlock_steps::install_multi_device(s).await;
     if s.prefs.pin_attempts != 0 {
         s.prefs.pin_attempts = 0;
         let _ = s.save_prefs();
@@ -363,6 +400,7 @@ pub(crate) async fn install_unlocked_account(
     // notifications. A generic ring left ringing past this point reads as a second
     // incoming call (§7.4).
     eng().clear_generics();
+    super::unlock_steps::spawn(inner, s.unlock_seq);
     Ok(id)
 }
 
@@ -406,7 +444,17 @@ pub(crate) fn keep_hold_while_locked(prefs: &Prefs) -> bool {
 /// The lock itself — shared by the command and the engine's background auto-lock
 /// (the UI-side idle timer freezes when the webview is backgrounded; see §7.3).
 pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
+    // A call ends here as a hang-up ends it, while there is still a key to seal its end
+    // with. A connected 1:1 call was told anyway — its room closes with it — but one
+    // waiting on its resume ("reconnecting…") has no room, and a group call's members hear
+    // a closed leg as a drop: without a terminal each waited out its window, up to two
+    // minutes. Whichever is here; the rest of the lock then finds nothing of it.
+    let _ = call_hangup_inner(inner).await;
+    let _ = group_call_hangup_inner(inner).await;
     let mut s = inner.lock().await;
+    // What the outbox holds — those ends included — goes out without the vault, and leaves
+    // it: nothing of it is posted a second time at the next unlock.
+    crate::outbox::hand_over_at_lock(inner, &mut s);
     s.account = None;
     s.history = History::new();
     s.last_presence_ok = None;
@@ -418,10 +466,14 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     if let Some(offer) = s.incoming.take() {
         eng().cancel_ring(&offer.ring_handle, "");
     }
-    if let Some(pending) = s.claiming.take() {
+    if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
     }
-    if let Some(rc) = s.reconnect.take() {
+    if let Some(rc) = s
+        .reconnect
+        .take()
+        .or_else(|| s.resuming.take().map(|r| r.rc))
+    {
         eng().end_system_call(&rc.ring_handle, telecom::cause::LOCAL);
     }
     // The capsule layer's view goes with it: pending rings belong to calls that just
@@ -435,6 +487,7 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     save_call_store(&mut s);
     s.call_bindings.clear();
     if let Some(gc) = s.group_call.take() {
+        crate::call::group_end::log_group_end(&gc, "the vault locked");
         let _ = gc.stop.send(true);
         eng().end_system_call(&gc.ring_handle, telecom::cause::LOCAL);
     }
@@ -444,6 +497,11 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     if let Some(pending) = s.group_claiming.take() {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
     }
+    if let Some(start) = s.group_starting.take() {
+        eng().end_system_call(&start.ring_handle, telecom::cause::LOCAL);
+    }
+    // What we knew of calls running without us — and the rooms held for them — goes too.
+    crate::call::group_seen::clear(&mut s);
     if let Some(stop) = s.stop.take() {
         let _ = stop.send(true); // the live-delivery task exits promptly
     }

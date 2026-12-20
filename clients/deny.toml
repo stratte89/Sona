@@ -15,10 +15,10 @@ ignore = [
 
 [licenses]
 version = 2
-# Sona itself is AGPL-3.0-or-later. Dependencies must be permissive or weak-copyleft.
+# Sona itself is GPL-3.0-or-later. Dependencies must be permissive or weak-copyleft.
 allow = [
   # Sona's own crates.
-  "AGPL-3.0-or-later",
+  "GPL-3.0-or-later",
   "MIT",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",

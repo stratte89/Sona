@@ -1,0 +1,50 @@
+# Onion-service front for the Sona relay — an ADDITION to your normal Caddyfile (or the
+# whole of it, for an onion-only relay). See docs/DEPLOYMENT.md "Onion service".
+#
+# Tor delivers every onion connection from 127.0.0.1. Proxied naively, every onion
+# user would arrive at the relay as the same client and share ONE rate-limit bucket,
+# ONE socket allowance (MAX_WS_PER_IP) and ONE share of every per-client ceiling — a
+# handful of users would lock each other out. Tor solves this itself:
+#
+#     HiddenServiceExportCircuitID haproxy
+#
+# makes it prefix each connection with a PROXY-protocol header naming a per-circuit
+# pseudo-address (fc00:dead:beef:4dad::/64 + the circuit id). The listener wrapper
+# below reads that header, so {remote_host} is distinct per Tor circuit and the relay's
+# per-client limits work the way they do on the clearnet. The address identifies a
+# circuit, never a person or a location: nothing is learned about the user.
+#
+# This listener must be reachable from Tor ONLY (loopback, a port nothing else is
+# pointed at): anything that can connect to it can claim any address it likes.
+#
+# Not validated in CI — run `caddy validate --config <file>` before deploying.
+# Needs Caddy 2.7 or newer (built-in proxy_protocol listener wrapper).
+{
+	servers 127.0.0.1:8480 {
+		listener_wrappers {
+			proxy_protocol {
+				timeout 5s
+				allow 127.0.0.1/32
+			}
+		}
+		timeouts {
+			read_header 10s
+			read_body 2m
+			idle 10m
+		}
+	}
+}
+# Plain HTTP on purpose: the onion service is the encrypted, authenticated channel.
+http://:8480 {
+	bind 127.0.0.1
+	# No access logs, same as the clearnet site (docs/DEPLOYMENT.md "What the logs show").
+	log {
+		output discard
+	}
+	# Docker: relay:5002. Bare metal: 127.0.0.1:5002.
+	reverse_proxy 127.0.0.1:5002 {
+		# The per-circuit address from Tor's PROXY header. Load-bearing: with PROD=1 the
+		# relay refuses requests that carry no X-Real-IP at all.
+		header_up X-Real-IP {remote_host}
+	}
+}

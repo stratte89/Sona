@@ -79,6 +79,11 @@ pub(super) struct Encoder {
     /// Size the MFT was configured for; a differently-sized frame rebuilds the encoder.
     dims: (u32, u32),
     content: video::Content,
+    /// `(bits per second, frames per second)` the MFT is, or is about to be, configured
+    /// for.
+    rate: (u32, u32),
+    /// The rate changed since the MFT was configured; the next frame rebuilds it.
+    rate_dirty: bool,
     /// Monotonic sample time in 100 ns units, which is what MF counts in.
     clock: i64,
     frame_ticks: i64,
@@ -111,12 +116,18 @@ impl Encoder {
         // actually produces, including when the governor changes it. Shared with the
         // probe (see `super::open_dims`) so what gets proven is what gets used.
         let (w, h) = super::open_dims(content);
-        Encoder::open_at(content, w, h, skip)
+        Encoder::open_at(content, super::open_rate(content), w, h, skip)
     }
 
     /// As [`Encoder::open`], for a size the caller already knows — the resize path, which
     /// needs the same "try every candidate" search rather than a second, weaker one.
-    fn open_at(content: video::Content, w: u32, h: u32, skip: usize) -> Result<Encoder, String> {
+    fn open_at(
+        content: video::Content,
+        rate: (u32, u32),
+        w: u32,
+        h: u32,
+        skip: usize,
+    ) -> Result<Encoder, String> {
         mf_startup();
         let candidates = hardware_encoders()?;
         if skip >= candidates.len() {
@@ -157,6 +168,8 @@ impl Encoder {
                 mft_allocates: false,
                 dims: (0, 0),
                 content,
+                rate,
+                rate_dirty: false,
                 clock: 0,
                 frame_ticks: 0,
                 nv12: Vec::new(),
@@ -173,11 +186,7 @@ impl Encoder {
     /// Point the MFT at a frame size. Output type first, then input — encoders reject an
     /// input type until they know what they are producing.
     fn configure(&mut self, w: u32, h: u32) -> Result<(), String> {
-        let (bitrate, fps) = match self.content {
-            video::Content::Camera => (video::CAMERA_BITRATE, video::CAMERA_MAX_FPS),
-            video::Content::Screen => (video::SCREEN_BITRATE, video::SCREEN_MAX_FPS),
-        };
-        let fps = fps.round().max(1.0) as u32;
+        let (bitrate, fps) = self.rate;
         self.frame_ticks = 10_000_000 / fps as i64;
 
         // Before the types: an encoder configured for a file is no use to a call, and
@@ -315,8 +324,10 @@ impl video::H264Encode for Encoder {
             return Err("invalid frame".into());
         }
         let (w, h) = (frame.width as u32, frame.height as u32);
-        if (w, h) != self.dims {
-            // The governor stepped the capture down (or the shared window resized).
+        // (Rebuilding replaces `self` whole, so the flag is cleared by the rebuild.)
+        if (w, h) != self.dims || self.rate_dirty {
+            // The governor stepped the capture down, the shared window resized, or the
+            // uplink changed the rate this leg may use (see `set_rate`).
             //
             // A whole new MFT, not a renegotiated one. Setting fresh types on a streaming
             // hardware MFT is legal on paper and unreliable in practice — the same
@@ -338,7 +349,7 @@ impl video::H264Encode for Encoder {
             // 1920-wide. A new MFT also means new parameter sets, and the remembered ones
             // must not be prepended to its stream — a fresh `Encoder` gets that for free.
             let clock = self.clock;
-            *self = Encoder::open_at(self.content, w, h, 0)?;
+            *self = Encoder::open_at(self.content, self.rate, w, h, 0)?;
             // Sample times must keep moving forward across the swap; an MFT handed a
             // timeline that restarts at zero is entitled to treat it as a discontinuity.
             self.clock = clock;
@@ -405,6 +416,28 @@ impl video::H264Encode for Encoder {
         } else {
             self.params.apply(out)
         })
+    }
+
+    /// Rebuild the MFT at the new rate on the next frame.
+    ///
+    /// `CODECAPI_AVEncCommonMeanBitRate` is nominally settable on a running encoder, and
+    /// doing that would save the keyframe a rebuild costs. It is not relied on, for the
+    /// reason the resize above builds a new MFT instead of renegotiating: what a
+    /// hardware MFT accepts mid-stream differs by vendor and by driver, a refusal is
+    /// often silent, and a rate change that silently did nothing is the one outcome this
+    /// exists to prevent. The rebuild is the path every machine already takes.
+    fn set_rate(&mut self, bitrate: u32, fps: f32) {
+        let rate = (bitrate, super::whole_fps(fps));
+        if rate != self.rate {
+            self.rate = rate;
+            self.rate_dirty = true;
+        }
+    }
+
+    /// It does: see `set_rate`. The engine therefore moves this encoder between a few
+    /// operating points rather than through every rung.
+    fn rate_change_restarts(&self) -> bool {
+        true
     }
 
     fn force_keyframe(&mut self) {

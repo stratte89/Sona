@@ -78,12 +78,14 @@ impl Client {
     /// Relay a previously prepared envelope. Pure network — needs no account state, so a
     /// caller can do this outside any lock that guards the account.
     pub async fn post_envelope(&self, envelope: &Envelope) -> Result<()> {
+        crate::sealorder::posting(envelope);
         let resp = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
             .json(envelope)
             .send()
             .await?;
+        self.note_rate_refusal(&resp);
         ensure_ok(resp).await
     }
     /// Gossip transport: send our current Key Transparency tree head to a contact, so they
@@ -249,7 +251,7 @@ impl Client {
         let payload = ChatPayload::Knock {
             from: account.account_id().to_string(),
         };
-        self.prepare_fanout(account, history, contact, payload, None, None)
+        self.prepare_fanout(None, account, history, contact, payload, None, None)
             .await
     }
     /// Encrypt a [`ChatPayload`] for a contact and relay it. Returns the envelope msg_id.

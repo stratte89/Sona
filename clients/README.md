@@ -134,6 +134,10 @@ The lines worth knowing:
 | `[media] share-audio echo: locked at N ms, removed X dB (corr …, peak …, reseat aN/bN)` | the echo canceller found the delay and is cancelling |
 | `[media] share-audio echo: NOT LOCKED …` | it did not, and the peer may hear themselves |
 | `[media] audio frames lost in the last 5 s: …` | a frame path is shedding audio |
+| `[media] share-audio: capturing <app> (…)` | sharing chosen apps: this one is now being sent |
+| `[media] share-audio: capturing everything except this app …` | Windows 11 system audio, taken without our own playout in it |
+| `[media] share-audio: … failed (…) — using the output device and the echo canceller instead` | that did not work on this machine; the old path took over |
+| `[call] shared audio 5 s: received N frames, C concealed (L% loss) \| ran dry …, trimmed …, evicted … \| buffered …` | the *peer's* shared audio as it arrived here: loss hidden, and whether its buffer ran dry |
 
 `removed X dB` is reduction of the *whole* captured mix, not ERLE. Most of that mix is the
 audio being shared, which is supposed to survive, so it reads far below the real
@@ -164,9 +168,78 @@ is playing — other audio makes the numbers meaningless.
 | `where_does_each_captured_frame_come_from` | is the capture a faithful, in-order copy of the playout? |
 | `measure_the_real_loopback_delay` | how long is the loopback, by clicks? |
 | `capture_actually_contains_our_playout` | is our audio in the capture at all, by tone? |
+| `microphone_canceller_against_the_real_audio_stack` | does the **microphone's** canceller find and remove the playout on this machine? |
 
 The last three need `SONA_AEC_BYPASS=1` as well — they measure what the canceller is
 *handed*, and without the bypass the echo has already been subtracted from it.
+
+**Silently, with no speakers and no microphone.** None of this needs real hardware or
+needs to be heard: a private PipeWire with a null sink runs the same production code
+against a properly clocked device that reaches nothing. `desktop/scripts/local-e2e/up.sh`
+builds one; run the test binary with that instance's `XDG_RUNTIME_DIR` (and a `HOME`
+holding a PulseAudio cookie, or the monitor source cannot be opened). For the microphone
+test, loop the sink back into the virtual microphone first:
+
+```sh
+pw-link sona-test-sink:monitor_FL sona-test-source:input_FL
+```
+
+Measured that way on 2026-12-01, and again on 2026-12-02 after the echo changes: the
+share canceller locks at 43 ms and removes 47.8 dB, and the microphone's goes from
+−37 dB to −77 dB with the canceller switched on. (`measure_the_real_loopback_delay` wants
+`SONA_AEC_BYPASS=1`: with the canceller on, the click it listens for is removed.)
+
+A share that lags, rather than echoes, is a different instrument: under `--debug` every
+5 s there is a `screen uplink:` line — the rate the link has been shown to carry, how
+late the far end says the voice is arriving, the rung and size being sent (`link allows
+N, this machine M`: which of the two is holding the size down), and how many frames
+were held back. Outbound video always adapts this way; there is no user switch for it.
+`SONA_VIDEO_FEEDBACK=off` makes a client behave on the wire like an old
+one altogether — for tests; it is read once, at the start of a call. See the media v2
+section of [docs/PROTOCOL.md](../docs/PROTOCOL.md).
+
+A share that arrives fine but shows badly is the display path, on the watching side.
+Both people in a 1:1 call may share at once, so the call stage is a set of stream tiles
+(`js/86-callstage.js`, input in `88-calltiles.js`): the other person's screen and
+camera and your own, keyed by who sends them and what they are. One tile has the stage;
+the rest are thumbnails in a strip (over the stage's edge on a phone and in fullscreen),
+and a click puts one on the stage. Decoded frames reach the webview over one Tauri
+channel, and the page acknowledges each after painting it (`call_frame_ack`), at most
+two in flight per stream. The page also tells the shell each tile's room in device
+pixels and whether it shows the stream as a thumbnail (`call_tile_room`, `thumb`). A
+stream it calls a thumbnail is sent at 320, 480 or 640 wide and at most ten frames a
+second; the one on the stage gets every frame, at a width the governor raises from 1280
+while the page keeps up (never on Android). Only the page's word makes a thumbnail: a
+share watched in a narrow window is not one, however small its tile. Your own previews
+are sized by their tile (160–1280 wide, at most 480 on Android), ten a second. Under
+`--debug`:
+
+| Line | Says |
+|---|---|
+| `[video] peer screen: in a small tile — sent at N px wide, ten frames a second` | the page made that stream a thumbnail |
+| `[video] peer screen: shown large again — every frame, at the governed width` | and put it back on the stage |
+| `[video] peer …: shown at N px wide …` / `… back to 1280 px from N …` | the governor raised or lowered the stream on the stage |
+| `[video] the page has taken no frame for two write-offs running: …` | the page is gone or its channel is stuck: one small frame a second per stream until it takes one |
+| `[video] the page has stopped taking frames while they keep coming: asking it to rebind …` | the shell asked the page for a fresh channel (`media_rebind`) |
+
+The controller's own promises are checked against a link model, with the voice in the
+queue, on some nine thousand simulated five-minute calls (`cargo test --release -p
+client-core --lib media::uplink`, about five minutes; a debug build runs a
+cross-section). The tables those gates were set from are ignored tests in
+`media/uplink/tests/events.rs` (`survey_*`): run them on both sides of a change.
+
+Every kind of bad link, at full screen size, against the real engine:
+
+```sh
+cd clients
+cargo test --release -p client-core --test share_uplink -- --ignored --nocapture matrix
+MATRIX=quic-up250k MATRIX_VERBOSE=1 cargo test --release -p client-core \
+  --test share_uplink -- --ignored --nocapture matrix      # one row, with the engine's account
+```
+
+`MATRIX_PAGE=file` supplies a real screen to share (raw 8-bit luma, 1920 wide, at least
+4320 rows); `encoder_sizes` and `encoder_quality` in the same file say what the encoder
+makes of it at each rung.
 
 See [docs/CALL_AUDIO.md](../docs/CALL_AUDIO.md) for how the path fits together and the
 traps that have already cost releases.

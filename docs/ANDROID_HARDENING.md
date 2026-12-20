@@ -151,6 +151,9 @@ script refuses to guess and asks for a manual merge.
 
 On **desktop**, the same screen-capture protection is on via `contentProtected: true` in
 `tauri.conf.json` (effective on Windows/macOS; Linux has no compositor-level equivalent).
+A call popped out into a window of its own gets the same protection, and its title says
+only "Call — Sona" when notifications are set to reveal nothing (a window title is read by
+task bars, window switchers and screen-share pickers).
 
 ## What we deliberately do not do
 

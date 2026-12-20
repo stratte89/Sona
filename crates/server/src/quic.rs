@@ -60,6 +60,9 @@ pub struct QuicInfo {
 pub struct QuicMemberTx {
     conn: quinn::Connection,
     ctrl: tokio::sync::mpsc::UnboundedSender<String>,
+    /// Reliable groups bound for this member, in the order they must arrive. Drained by
+    /// one writer task — see [`QuicMemberTx::send_cells_stream`].
+    groups: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 }
 
 impl QuicMemberTx {
@@ -78,14 +81,23 @@ impl QuicMemberTx {
     }
 
     /// Reliable media: one short unidirectional stream carrying pre-framed cells.
+    ///
+    /// Queued for a single writer, **not** spawned. Each group used to get a task of its
+    /// own, and two tasks spawned back to back are not obliged to open their streams in
+    /// that order — on a multi-threaded runtime they routinely do not. The client reads
+    /// streams in the order they were opened, so a later group simply arrived first, and
+    /// every track seals its cells under a counter the receiver requires to rise: the
+    /// overtaken group was delivered intact and thrown away as a replay. For video that
+    /// is a lost frame and a keyframe request, which is itself the largest frame there
+    /// is. For control it was a `TrackOff` or a keyframe request that "did not always
+    /// arrive". The regression test sends four hundred groups and the old code misplaced
+    /// one within the first dozen, every run.
+    ///
+    /// One writer costs nothing the old arrangement was not already paying: the client
+    /// reads these streams strictly one after another, so a group could never be *used*
+    /// before the one ahead of it anyway.
     pub fn send_cells_stream(&self, framed: Vec<u8>) {
-        let conn = self.conn.clone();
-        tokio::spawn(async move {
-            if let Ok(mut s) = conn.open_uni().await {
-                let _ = s.write_all(&framed).await;
-                let _ = s.finish();
-            }
-        });
+        let _ = self.groups.send(framed);
     }
 
     /// The peer hung up and the room dissolved. The `peer_left` control line may still
@@ -256,7 +268,7 @@ async fn handle_connection(conn: quinn::Connection, state: AppState) {
     );
     {
         let key = format!("call:{peer_key}");
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         if !inner.rate.check(&key, crate::state::now()) {
             conn.close(3u32.into(), b"rate limited");
             return;
@@ -275,13 +287,47 @@ async fn handle_connection(conn: quinn::Connection, state: AppState) {
         }
     });
 
-    let member = Member::new(MemberTx::Quic(QuicMemberTx {
-        conn: conn.clone(),
-        ctrl: ctrl_tx,
-    }));
+    // Reliable-group writer: the one place streams toward this member are opened, so
+    // they are opened — and therefore read — in the order the groups were forwarded.
+    let (groups_tx, mut groups_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // Bytes waiting in that queue: counted in by `Member::admit`, out by the writer.
+    let queued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let group_writer = {
+        let conn = conn.clone();
+        let queued = queued.clone();
+        tokio::spawn(async move {
+            use std::sync::atomic::Ordering;
+            while let Some(framed) = groups_rx.recv().await {
+                // The connection going away is the only way out; a single stream that
+                // fails costs that group and nothing after it.
+                let opened = conn.open_uni().await;
+                if let Ok(mut s) = opened {
+                    let _ = s.write_all(&framed).await;
+                    let _ = s.finish();
+                }
+                queued.fetch_sub(
+                    framed.len().min(queued.load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
+                if conn.close_reason().is_some() {
+                    break;
+                }
+            }
+        })
+    };
+
+    let member = Member::with_queue(
+        MemberTx::Quic(QuicMemberTx {
+            conn: conn.clone(),
+            ctrl: ctrl_tx,
+            groups: groups_tx,
+        }),
+        queued,
+    );
     let Some(my_id) = join_room(&state, &call_id, member, &peer_key) else {
         conn.close(2u32.into(), b"room full");
         writer.abort();
+        group_writer.abort();
         return;
     };
 
@@ -364,6 +410,7 @@ async fn handle_connection(conn: quinn::Connection, state: AppState) {
     streams.abort();
 
     writer.abort();
+    group_writer.abort();
     leave_room(&state, &call_id, my_id);
 }
 

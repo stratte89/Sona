@@ -3,7 +3,7 @@ name = "client-core"
 version = "0.0.0"
 edition = "2021"
 description = "Headless Sona client SDK: account lifecycle, KT-verified contact discovery, sealed-sender messaging, and the relay transport. UI-agnostic so Tauri desktop and Android share one tested core."
-license = "AGPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 crypto-core = { workspace = true }
@@ -40,15 +40,28 @@ opusic-sys = "0.7"
 # frame decodes as it arrives. Chosen over libvpx bindings, which need a system libvpx
 # and don't cross-compile cleanly to the Android NDK.
 openh264 = "0.9"
+# The same raw bindings `openh264` is built on (already in the tree, features unified
+# with it), named directly for the two option structs a live bitrate change needs — the
+# safe wrapper can only set a rate when an encoder is created. See media::video::Encoder.
+openh264-sys2 = { version = "0.9", default-features = false }
 # QUIC media path: datagrams for voice (no TCP head-of-line blocking), short reliable
 # streams for video frames. Certificate trust = exact-hash pin fetched from the relay's
 # HTTP API (see media::quic docs); ring only, matching the rest of the tree.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# One socket option on a group call's WebSocket legs (`TCP_NOTSENT_LOWAT`, see
+# callmedia::CellSender::bound_unsent). Already in the tree through tokio, same version.
+socket2 = { version = "0.6", features = ["all"] }
 # Device-link hardware attestation (attest.rs): parse + signature-verify the Android
 # Keystore attestation certificate chain a new device attaches to its link request.
 # "verify" pulls the same ring already in the tree via rustls.
 x509-parser = { version = "0.16", features = ["verify"] }
+
+[dev-dependencies.tokio]
+# `start_paused` — the voice pacer's tests assert an exact frame grid across a simulated
+# stall, which is only meaningful against a clock the test controls.
+workspace = true
+features = ["test-util"]
 
 [dev-dependencies.rcgen]
 # attest.rs unit tests mint a synthetic attestation chain (root + leaf with the
@@ -59,6 +72,9 @@ version = "0.13"
 # Device-bound vaults via the platform keyring; enabled by the Tauri shell.
 # (No-op on Android, where the Keystore backend below is compiled in instead.)
 os-keyring = ["dep:keyring"]
+# For a shell's own tests, never a build that ships: stand in for a KT-verified resolve that
+# their stand-in relay has no log to serve (`Client::keep_resolve_for_tests`).
+test-hooks = []
 
 # Optional: OS-keyring storage for the vault device key (Linux Secret Service /
 # Windows Credential Manager). Behind a feature so headless builds stay light; not

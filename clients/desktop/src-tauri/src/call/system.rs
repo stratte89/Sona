@@ -150,10 +150,20 @@ async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
             s.group_incoming
                 .as_ref()
                 .is_some_and(|o| o.ring_handle == ring),
-            s.call.as_ref().is_some_and(|c| c.ring_handle == ring),
-            s.group_call.as_ref().is_some_and(|c| c.ring_handle == ring),
+            // A call reconnecting is still the call the system shows; ending it there ends
+            // it here (the hang-up path owns both of those states too).
+            s.call.as_ref().is_some_and(|c| c.ring_handle == ring)
+                || s.reconnect.as_ref().is_some_and(|r| r.ring_handle == ring)
+                || s.resuming
+                    .as_ref()
+                    .is_some_and(|r| r.rc.ring_handle == ring),
+            s.group_call.as_ref().is_some_and(|c| c.ring_handle == ring)
+                || s.group_starting
+                    .as_ref()
+                    .is_some_and(|start| start.ring_handle == ring),
             s.claiming
                 .as_ref()
+                .or(s.answering.as_ref())
                 .is_some_and(|p| p.offer.ring_handle == ring),
             s.group_claiming
                 .as_ref()
@@ -177,13 +187,36 @@ async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
 /// A held call keeps its session but sends silence: the mic is muted while another call
 /// owns the audio, and unmuted when Telecom hands it back. Deliberately not a teardown —
 /// a cellular call ending must leave the Sona call where it was.
+///
+/// "Unmuted" meaning: no longer held. The user's own mute is a separate reason to be
+/// silent and outlasts the hold — this used to write the one flag both shared, so a muted
+/// user came back from a cellular call with a live microphone. A 1:1 call that is
+/// reconnecting holds the same switches the resumed session will run with, and is held
+/// the same way.
 async fn set_muted(inner: &Arc<Mutex<Session>>, ring: &str, muted: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
     let s = inner.lock().await;
     if let Some(call) = s.call.as_ref().filter(|c| c.ring_handle == ring) {
-        call.toggles.muted.store(muted, Relaxed);
+        call.media.mute.set_held(muted);
+    } else if let Some(rc) = s
+        .reconnect
+        .as_ref()
+        .or(s.resuming.as_ref().map(|r| &r.rc))
+        .filter(|r| r.ring_handle == ring)
+    {
+        rc.media.mute.set_held(muted);
     } else if let Some(group) = s.group_call.as_ref().filter(|c| c.ring_handle == ring) {
-        group.muted.store(muted, Relaxed);
+        group.media.mute.set_held(muted);
+    } else if let Some(joining) = s
+        .group_claiming
+        .as_ref()
+        .filter(|c| c.offer.ring_handle == ring)
+        .and_then(|c| c.won.as_ref())
+    {
+        // A group call being joined: the hold is in force from its first frame.
+        joining.set_held(muted);
+    } else if let Some(start) = s.group_starting.as_ref().filter(|s| s.ring_handle == ring) {
+        // Or one being started (on Android, perhaps waiting on the microphone prompt).
+        start.mute.set_held(muted);
     }
 }
 
@@ -207,7 +240,7 @@ fn route_changed(route: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use client_core::callstate::CallTerminalReason as R;
 
@@ -342,7 +375,11 @@ mod tests {
                 peer_reply_to_mailbox: "b".repeat(64),
                 caller: true,
                 peer_media2: true,
-                connected_at: now_secs() - 30,
+                clock: CallClock::connected_for(30),
+                media: crate::call::switches::CallMedia::inert(),
+                deadline: tokio::time::Instant::now(),
+                peer_resumes: true,
+                rooms: vec![old_call_id.clone()],
             });
         }
         assert!(give_up_reconnect(
@@ -369,9 +406,24 @@ mod tests {
         eng().start_system_call(&resumed, "bob", false, false);
         {
             let mut s = inner.lock().await;
-            s.call = Some(a_call(&resumed, "new-room"));
+            let mut call = a_call(&resumed, "new-room");
+            call.resume_of = Some(crate::state::ResumeOf {
+                old_call_id: old_call_id.clone(),
+                old_offer_id: client_core::callstate::random_call_id(),
+                deadline: tokio::time::Instant::now(),
+            });
+            s.call = Some(call);
         }
-        assert!(give_up_resumed_call(&mut *inner.lock().await, "new-room"));
+        let client = Arc::new(Client::new(
+            "http://127.0.0.1:1",
+            "ws://127.0.0.1:1",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ));
+        assert!(expire_resume(
+            &client,
+            &mut *inner.lock().await,
+            &old_call_id
+        ));
         assert!(
             !eng().system_calls().contains(&resumed),
             "a resumed session that never connected must not leave a call in Telecom"
@@ -380,8 +432,8 @@ mod tests {
     }
 
     /// A live 1:1 call, as the give-up paths see it.
-    fn a_call(ring_handle: &str, call_id: &str) -> CallCtl {
-        use std::sync::atomic::{AtomicBool, AtomicU64};
+    pub(crate) fn a_call(ring_handle: &str, call_id: &str) -> CallCtl {
+        use std::sync::atomic::AtomicBool;
         CallCtl {
             call_instance_id: client_core::callstate::random_call_id(),
             offer_id: client_core::callstate::random_call_id(),
@@ -392,9 +444,9 @@ mod tests {
             peer_device_key: "bob-device".into(),
             peer_reply_to_mailbox: "b".repeat(64),
             caller: true,
-            toggles: client_core::media::MediaToggles::default(),
+            media: crate::call::switches::CallMedia::inert(),
             connected: Arc::new(AtomicBool::new(false)),
-            connected_at: Arc::new(AtomicU64::new(0)),
+            clock: CallClock::new(),
             peer_media2: Arc::new(AtomicBool::new(true)),
             video_ready: Arc::new(AtomicBool::new(false)),
             peer_camera: Arc::new(AtomicBool::new(false)),
@@ -404,6 +456,10 @@ mod tests {
             ring_fanout: 1,
             busy_devices: std::collections::HashSet::new(),
             stop: tokio::sync::watch::channel(false).0,
+            peer_resumes: true,
+            resume_of: None,
+            voice: Arc::new(AtomicBool::new(false)),
+            rooms: vec![call_id.to_string()],
         }
     }
 
@@ -418,6 +474,7 @@ mod tests {
     #[tokio::test]
     async fn answering_the_generic_locked_ring_holds_the_exact_call_for_the_unlock() {
         use client_core::callstore::PendingRing;
+        let _device = crate::test_device::take().await;
 
         let inner: Arc<Mutex<Session>> = Arc::default();
         let call = client_core::callstate::random_call_id();
@@ -448,7 +505,7 @@ mod tests {
 
         answered(&inner, notifier::LOCKED_CALL_RING).await;
 
-        let s = inner.lock().await;
+        let mut s = inner.lock().await;
         let pending = s
             .pending_unlock
             .as_ref()
@@ -462,13 +519,10 @@ mod tests {
             !eng().ring_active(),
             "pressing Answer stops the ringtone, whatever happens next"
         );
-    }
-
-    /// The test keyguard is a process-global device state, so the tests that set it run one
-    /// at a time rather than racing each other's answer decisions.
-    fn keyguard_serial() -> &'static Mutex<()> {
-        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(Mutex::default)
+        // The answer's deadline was armed on the engine: let it find nothing to give up on
+        // when it fires, long after this test let go of the device (it would take the shared
+        // ring down from a thread that does not hold it, under another test).
+        s.pending_unlock = None;
     }
 
     /// An inbound 1:1 ring, as `answer_plan` sees it.
@@ -510,7 +564,7 @@ mod tests {
     /// state is armed.
     #[tokio::test]
     async fn an_answer_over_the_keyguard_costs_a_human_check_even_with_the_vault_open() {
-        let _serial = keyguard_serial().lock().await;
+        let _device = crate::test_device::take().await;
         let inner: Arc<Mutex<Session>> = Arc::default();
         let ring = client_core::callstate::random_call_id();
         let call = {
@@ -590,7 +644,7 @@ mod tests {
     /// caller (and this account's other devices) have to hear it.
     #[tokio::test]
     async fn declining_over_the_keyguard_is_never_gated() {
-        let _serial = keyguard_serial().lock().await;
+        let _device = crate::test_device::take().await;
         notifier::keyguard::set(true);
         let inner: Arc<Mutex<Session>> = Arc::default();
         let ring = client_core::callstate::random_call_id();
@@ -628,6 +682,7 @@ mod tests {
     #[tokio::test]
     async fn answering_in_a_cold_process_still_stops_the_ringtone() {
         use client_core::callstore::PendingRing;
+        let _device = crate::test_device::take().await;
 
         let inner: Arc<Mutex<Session>> = Arc::default();
         let call = client_core::callstate::random_call_id();
@@ -726,3 +781,9 @@ mod tests {
         assert_eq!(disconnect_cause(R::AnsweredHere), telecom::cause::LOCAL);
     }
 }
+
+// What a call's switches do across a hold, a drop and a resume, through the paths that
+// carry them (Telecom's events here, the resume's own steps in `reconnect`).
+#[cfg(test)]
+#[path = "system_switches_tests.rs"]
+pub(crate) mod switches_tests;

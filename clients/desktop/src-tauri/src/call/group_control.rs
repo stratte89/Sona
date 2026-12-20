@@ -12,9 +12,36 @@ pub(crate) fn send_group_call_terminal_everywhere(
     coordinator: &GroupCoordinator,
     reason: client_core::callstate::CallTerminalReason,
 ) {
-    let Some(group) = s.history.group(group_id).cloned() else {
+    send_group_call_terminal_to(
+        client,
+        s,
+        group_id,
+        call_instance,
+        ring_id,
+        coordinator,
+        reason,
+        None,
+    );
+}
+
+/// The same, to one member only (`only`, by username) — or to every member (`None`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_group_call_terminal_to(
+    client: &Arc<Client>,
+    s: &mut Session,
+    group_id: &str,
+    call_instance: &str,
+    ring_id: &str,
+    coordinator: &GroupCoordinator,
+    reason: client_core::callstate::CallTerminalReason,
+    only: Option<&str>,
+) {
+    let Some(mut group) = s.history.group(group_id).cloned() else {
         return;
     };
+    if let Some(only) = only {
+        group.members.retain(|member| member.username == only);
+    }
     let multi = s.multi_device;
     let actor_device_id = s.history.self_device_id();
     let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
@@ -239,18 +266,39 @@ pub(crate) async fn send_offers_for_group(
 }
 
 /// Bound the connecting state when no group pair leg ever starts flowing.
+///
+/// Only that: a call this device has been connected in (a pair heard —
+/// `GroupCallCtl::clock`) is never ended here. With no leg up it is a call whose
+/// pairs are being brought back (`group_recover`), which a dead network makes the normal
+/// state for a while. It used to look at the legs up *now*: a member whose network died in
+/// the first seconds of a call (since 0.1.69 the legs of a silent path drop within 8 s) was
+/// ended at the signal's expiry, silently, as an "Unanswered group call", and told everyone
+/// it had gone — the coordinator so ending the call for all. And the starter never ends it
+/// for members who are in it with each other: it leaves (`starter_gives_up`).
+///
+/// It is the timeout of the install it finds as it starts — it is armed right after that
+/// install. A return to the same call later
+/// (we left, and pressed "Join call") is another install, with no timeout of its own: this
+/// one used to find it by the call's identity and end it as "Unanswered" when the ring's
+/// deadlines passed before the return had anyone connected.
 pub(crate) fn spawn_group_no_answer_timeout(
     inner: Arc<Mutex<Session>>,
     client: Arc<Client>,
     call_instance: String,
 ) {
     eng().spawn(async move {
-        let Some((ring_expires_at, signal_expires_at)) = ({
+        let Some((ring_expires_at, signal_expires_at, install)) = ({
             let s = inner.lock().await;
             s.group_call
                 .as_ref()
                 .filter(|call| call.call_instance == call_instance)
-                .map(|call| (call.deadline.ring_expires_at, call.deadline.expires_at))
+                .map(|call| {
+                    (
+                        call.deadline.ring_expires_at,
+                        call.deadline.expires_at,
+                        call.install,
+                    )
+                })
         }) else {
             return;
         };
@@ -263,14 +311,16 @@ pub(crate) fn spawn_group_no_answer_timeout(
             let Some(call) = s
                 .group_call
                 .as_ref()
-                .filter(|call| call.call_instance == call_instance)
+                .filter(|call| call.is(&call_instance, install))
             else {
                 return;
             };
-            if !call.connected.lock().unwrap().is_empty() {
+            if ever_connected(call) {
                 return;
             }
-            !local_group_coordinator(&s, &call.coordinator) || !call.answer_arbiters.is_empty()
+            !local_group_coordinator(&s, &call.coordinator)
+                || !call.answer_arbiters.is_empty()
+                || super::group_leave::others_in(&s.history, call)
         };
         if answered_or_joining {
             tokio::time::sleep(std::time::Duration::from_secs(
@@ -279,11 +329,24 @@ pub(crate) fn spawn_group_no_answer_timeout(
             .await;
         }
         let mut s = inner.lock().await;
-        let nobody = s.group_call.as_ref().is_some_and(|call| {
-            call.call_instance == call_instance && call.connected.lock().unwrap().is_empty()
-        });
+        let nobody = s
+            .group_call
+            .as_ref()
+            .is_some_and(|call| call.is(&call_instance, install) && !ever_connected(call));
         if nobody {
             if let Some(call) = s.group_call.take() {
+                // The starter with members in the call it never heard: it leaves, as a member
+                // who never got a pair up does — its terminal would end the call for them.
+                if local_group_coordinator(&s, &call.coordinator)
+                    && super::group_leave::others_in(&s.history, &call)
+                {
+                    starter_gives_up(&client, &mut s, call);
+                    return;
+                }
+                super::group_end::log_group_end(
+                    &call,
+                    "no pair ever connected before its ring and signal ran out",
+                );
                 let _ = call.stop.send(true);
                 eng().end_system_call(&call.ring_handle, telecom::cause::MISSED);
                 let _ = record_call_terminal(
@@ -301,11 +364,49 @@ pub(crate) fn spawn_group_no_answer_timeout(
                     &call.coordinator,
                     client_core::callstate::CallTerminalReason::Expired,
                 );
-                log_group_call_event(&mut s, &call.group_id, "📞 Unanswered group call");
+                // Never heard: "Unanswered group call".
+                log_group_call_end(&mut s, &call.group_id, true, &call.clock);
                 eng().emit("group_call", serde_json::json!({ "kind": "no_answer" }));
             }
         }
     });
+}
+
+/// Whether this device has been connected in the call: a pair heard, now or before.
+fn ever_connected(call: &GroupCallCtl) -> bool {
+    call.clock.ever_heard() || !call.connected.lock().unwrap().is_empty()
+}
+
+/// The starter's no-answer timeout found members in the call (`group_leave::others_in`)
+/// but no pair of its own ever up by the signal's expiry: it leaves — a leave, so the
+/// others go on (through v0.1.69 this was the coordinator's `Expired`, which ended the call
+/// for every member once it got out) — and the call stays joinable from here.
+fn starter_gives_up(client: &Arc<Client>, s: &mut Session, call: GroupCallCtl) {
+    super::group_end::log_group_end(
+        &call,
+        "no pair of ours ever connected while members were in it: we leave",
+    );
+    let _ = call.stop.send(true);
+    call.media.end_capture();
+    eng().end_system_call(&call.ring_handle, telecom::cause::ERROR);
+    let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
+    let _ = record_call_terminal(s, &call.call_instance, &call.ring_id, reason);
+    send_group_call_terminal_everywhere(
+        client,
+        s,
+        &call.group_id,
+        &call.call_instance,
+        &call.ring_id,
+        &call.coordinator,
+        reason,
+    );
+    super::group_seen::left_call(s, &call);
+    // Never heard, and others answered: "Group call".
+    log_group_call_end(s, &call.group_id, false, &call.clock);
+    eng().emit(
+        "group_call",
+        serde_json::json!({ "kind": "ended", "error": "Couldn't connect to the call" }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,30 +445,33 @@ pub(super) fn send_group_call_claim_to_coordinator(
         .unwrap_or_else(|| Err("group answer claim was not queued".into()))
 }
 
+/// Name the winner of a member's answer: to the device that claimed (`claimant_key`, on its
+/// own `claimant_mailbox` — a key and a mailbox of one device, or the copy cannot open where
+/// it lands), and on a multi-device relay to every other device of the account.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_group_call_winner_everywhere(
     client: &Arc<Client>,
     s: &mut Session,
     peer_username: &str,
-    peer_key: &str,
+    claimant_key: &str,
+    claimant_mailbox: &str,
     group_id: &str,
     call_instance_id: &str,
     ring_id: &str,
     claim_nonce: &str,
     winner_device_id: &str,
-    winner_reply_to_mailbox: &str,
 ) -> Result<(), String> {
     let multi = s.multi_device;
     let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    let contact = contact_for(peer_username, peer_key);
+    let contact = contact_for(peer_username, claimant_key);
     let envelopes = {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
         let exact = client
             .prepare_group_call_winner_v2_to_mailbox(
                 account,
-                peer_key,
-                winner_reply_to_mailbox,
+                claimant_key,
+                claimant_mailbox,
                 group_id,
                 call_instance_id,
                 ring_id,

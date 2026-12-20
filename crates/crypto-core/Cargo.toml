@@ -3,7 +3,7 @@ name = "crypto-core"
 version = "0.0.0"
 edition = "2021"
 description = "The single home for all Sona secrets: vault at-rest encryption, identity keys, and (later) the Double Ratchet + Key Transparency client."
-license = "AGPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 protocol-types = { path = "../protocol-types" }

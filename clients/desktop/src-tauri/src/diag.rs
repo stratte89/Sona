@@ -111,6 +111,9 @@ pub fn init(data_dir: &std::path::Path) {
     if !enabled() {
         return;
     }
+    // An envelope posted after ones sealed later to the same device (which it may then no
+    // longer open) says so here.
+    client_core::sealorder::on_overtake(write);
     let path = data_dir.join("sona-diag.log");
     let _ = std::fs::create_dir_all(data_dir);
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {

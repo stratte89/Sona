@@ -1,7 +1,20 @@
 // Sona desktop/mobile UI. All security logic is in the Rust `client-core` SDK; this file
 // only invokes Tauri commands, routes between screens, and renders results.
 const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+
+// The label of the window this page is in: `main`, or `call-<n>` for a call popped out into
+// a window of its own (91-callwin.js), which runs this same page in its call-only mode.
+const MY_LABEL = (() => {
+  try { return window.__TAURI__.window.getCurrentWindow().label || 'main'; } catch (_) { return 'main'; }
+})();
+const CALL_WINDOW = /^call-[1-9][0-9]*$/.test(MY_LABEL);
+// A call's own window hears the call and nothing else: no messages, no typing, no
+// navigation, no prompts meant for the app — the shell sends an event only to a page that
+// listens for it, so a listener never registered is an event that never arrives here.
+const CALL_WINDOW_EVENTS = ['call', 'group_call', 'audio_route', 'call_window', 'call_fullscreen', 'call_muted'];
+const listen = CALL_WINDOW
+  ? (name, fn) => (CALL_WINDOW_EVENTS.includes(name) ? window.__TAURI__.event.listen(name, fn) : Promise.resolve(() => {}))
+  : window.__TAURI__.event.listen;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -112,6 +125,10 @@ const ICONS = {
   expand:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
   // Collapse-the-call-into-a-bubble: a screen with a picture-in-picture tile.
   pip:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><rect x="11.5" y="11" width="8" height="6" rx="1.5" fill="currentColor" stroke="none"/></svg>',
+  // The call out into a window of its own, and back into this one: an arrow leaving the
+  // corner of a frame, and one coming back into it.
+  popout:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-8.5 8.5"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>',
+  popin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4l-8.5 8.5M11.5 7v5.5H17"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>',
   // Vertical ellipsis: "there is a menu here". Same glyph the message bubbles use.
   dots:  '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="12" cy="19" r="1.9"/></svg>',
   // Fullscreen, and its inverse — arrows out of the corners, arrows back into them.
@@ -266,11 +283,46 @@ document.addEventListener('click', hideCtx);
 document.addEventListener('contextmenu', (e) => { if (!e.target.closest('.conv')) hideCtx(); });
 
 // Long-press support (Android / touch): fire the same menu as right-click.
+//
+// Three things a bare "550 ms timer, cancelled by any touchmove" gets wrong on a real
+// phone, each of which read as "long-press sometimes just doesn't work":
+//   • a resting finger is never perfectly still — a pixel of jitter fired touchmove and
+//     silently cancelled the hold. Movement now has to exceed a small slop to count;
+//   • a touch the system takes over (scroll, notification shade, palm) ends in
+//     touchcancel, not touchend, and left the timer armed to fire with no finger down;
+//   • lifting the finger after the hold fired produced an ordinary click on whatever
+//     was underneath — a held reaction chip opened its details AND toggled the reaction.
+//     The click that follows a fired hold is swallowed.
+const PRESS_HOLD_MS = 500, PRESS_HOLD_SLOP = 10;
 function onHold(el, fn) {
-  let t;
-  el.addEventListener('touchstart', (e) => { t = setTimeout(() => fn(e.touches[0].clientX, e.touches[0].clientY), 550); }, { passive: true });
-  el.addEventListener('touchend', () => clearTimeout(t));
-  el.addEventListener('touchmove', () => clearTimeout(t));
+  let t = null, sx = 0, sy = 0, fired = false;
+  const clear = () => { clearTimeout(t); t = null; };
+  el.addEventListener('touchstart', (e) => {
+    clear();
+    fired = false;
+    if (e.touches.length !== 1) return; // a pinch is not a press
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+    t = setTimeout(() => {
+      t = null;
+      if (!el.isConnected) return; // repainted away while the finger was down
+      fired = true;
+      fn(sx, sy);
+    }, PRESS_HOLD_MS);
+  }, { passive: true });
+  el.addEventListener('touchmove', (e) => {
+    if (t === null) return;
+    const p = e.touches[0];
+    if (!p || Math.hypot(p.clientX - sx, p.clientY - sy) > PRESS_HOLD_SLOP) clear();
+  }, { passive: true });
+  // Not every webview sends a click after a long press; do not leave the swallow armed
+  // for some later, unrelated click.
+  el.addEventListener('touchend', () => { clear(); if (fired) setTimeout(() => { fired = false; }, 400); });
+  el.addEventListener('touchcancel', () => { clear(); fired = false; });
+  el.addEventListener('click', (e) => {
+    if (!fired) return;
+    fired = false;
+    e.preventDefault(); e.stopImmediatePropagation();
+  }, true);
 }
 
 // Stable per-user hue so every contact gets their own avatar color.
@@ -408,6 +460,10 @@ async function probeInviteField() {
 }
 
 async function prefillConnect() {
+  // The proxy in force, so the field shows what the first request will actually use.
+  if (!$('#cx-proxy').value.trim()) {
+    try { $('#cx-proxy').value = (await invoke('socks_proxy')) || ''; } catch (_) {}
+  }
   const el = $('#cx-server');
   // Never clobber something the user already typed this session.
   if (el.value.trim() && el.value.trim() !== '127.0.0.1:5002') return;
@@ -418,6 +474,7 @@ async function prefillConnect() {
     $('#cx-scheme').value = m[1].toLowerCase();
     el.value = m[2];
     if (!$('#cx-pin').value.trim()) $('#cx-pin').value = inv.kt;
+    syncOnionUi();
   } catch (_) { /* not configured yet — leave the defaults */ }
 }
 $$('[data-goto]').forEach((el) => (el.onclick = () => show(el.dataset.goto)));
@@ -437,6 +494,12 @@ function routeBack() {
   if (!$('#modal').hidden) { closeModal(); return true; }
   if (!$('#msheet').hidden) { closeMsgSheet(); return true; }
   if (!$('#ctxmenu').hidden) { hideCtx(); return true; }
+  // An open stream or voice menu goes first — left open, it would still offer "Exit
+  // fullscreen" after Back had left it, or float over the chats once Back folds the call.
+  if (typeof volState !== 'undefined' && volState.open) { closeVolMenu(); return true; }
+  // A stream expanded to fullscreen steps back to the call before the call steps back to
+  // the app — the same thing Escape does on a desktop.
+  if (typeof volState !== 'undefined' && volState.fullscreen) { setFullscreen(null); return true; }
   // Back on a live call screen minimises it into the bubble (the call keeps running)
   // rather than navigating the app underneath it. An incoming ring has no bubble to
   // fall back to, so it keeps the screen until it is answered or declined.

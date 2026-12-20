@@ -72,7 +72,11 @@ struct Session {
 
 pub(super) struct Encoder {
     cuda: Arc<Context>,
-    content: video::Content,
+    /// `(bits per second, frames per second)` the session is, or is about to be,
+    /// configured for.
+    rate: (u32, u32),
+    /// The rate changed since the session was opened; the next frame reopens it.
+    rate_dirty: bool,
     session: Session,
     params: ParameterSets,
     /// Set by [`video::H264Encode::force_keyframe`], consumed by the next `encode`.
@@ -93,10 +97,12 @@ impl Encoder {
         // produces, including after the governor steps it down. Shared with the probe
         // (see `super::open_dims`) so what gets proven is what gets used.
         let dims = super::open_dims(content);
-        let session = Session::open(api, cuda.clone(), content, dims)?;
+        let rate = super::open_rate(content);
+        let session = Session::open(api, cuda.clone(), rate, dims)?;
         Ok(Encoder {
             cuda,
-            content,
+            rate,
+            rate_dirty: false,
             session,
             params: ParameterSets::default(),
             force_idr: false,
@@ -111,12 +117,18 @@ impl video::H264Encode for Encoder {
             return Err("invalid frame".into());
         }
         let dims = (frame.width as u32, frame.height as u32);
-        if dims != self.session.dims {
+        // A new size, or a new rate (see `set_rate`): either way a new session. One
+        // reopen covers both when a rung change moves the two together.
+        // The flag is taken before the comparison, not inside it: `||` would leave it
+        // set whenever the size had changed too, and the *next* frame would then reopen
+        // the session a second time for a rate it was already running at.
+        let rate_changed = std::mem::take(&mut self.rate_dirty);
+        if dims != self.session.dims || rate_changed {
             // Drop the old session *first*: on a driver whose session limit we are already
             // near, holding two at once is how a resize turns into a failed reopen.
             self.session.close();
-            self.session = Session::open(self.session.api, self.cuda.clone(), self.content, dims)
-                .map_err(|e| format!("NVENC resize to {}x{}: {e}", dims.0, dims.1))?;
+            self.session = Session::open(self.session.api, self.cuda.clone(), self.rate, dims)
+                .map_err(|e| format!("NVENC reopen at {}x{}: {e}", dims.0, dims.1))?;
             // A new session starts from an IDR anyway, but its parameter sets are new too,
             // so the remembered ones must not be prepended to it.
             self.params = ParameterSets::default();
@@ -140,21 +152,37 @@ impl video::H264Encode for Encoder {
     fn force_keyframe(&mut self) {
         self.force_idr = true;
     }
+
+    /// Reopen the session at the new rate on the next frame.
+    ///
+    /// NVENC can be reconfigured in place (`nvEncReconfigureEncoder`), and that would
+    /// avoid the keyframe a reopen costs. It is not used: it means transcribing another
+    /// versioned struct by hand against a driver ABI that this backend already treats
+    /// with suspicion, to save a keyframe that — with the one-frame VBV configured in
+    /// `initialize` — is no larger than any other frame. The reopen is the path the
+    /// resize already takes on every machine this runs on.
+    fn set_rate(&mut self, bitrate: u32, fps: f32) {
+        let rate = (bitrate, super::whole_fps(fps));
+        if rate != self.rate {
+            self.rate = rate;
+            self.rate_dirty = true;
+        }
+    }
+
+    /// It does: see `set_rate`. The engine therefore moves this encoder between a few
+    /// operating points rather than through every rung.
+    fn rate_change_restarts(&self) -> bool {
+        true
+    }
 }
 
 impl Session {
     fn open(
         api: &'static api::Api,
         cuda: Arc<Context>,
-        content: video::Content,
+        (bitrate, fps): (u32, u32),
         (w, h): (u32, u32),
     ) -> Result<Session, OpenFailure> {
-        let (bitrate, fps) = match content {
-            video::Content::Camera => (video::CAMERA_BITRATE, video::CAMERA_MAX_FPS),
-            video::Content::Screen => (video::SCREEN_BITRATE, video::SCREEN_MAX_FPS),
-        };
-        let fps = fps.round().max(1.0) as u32;
-
         let mut params: abi::OpenSessionExParams = unsafe { abi::zeroed() };
         params.version = g::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         params.device_type = g::NV_ENC_DEVICE_TYPE_CUDA;

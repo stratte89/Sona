@@ -417,8 +417,10 @@ async fn video_and_screen_audio_flow_e2e_through_the_blind_relay() {
         }
     }
 
-    // Let ~1.5 s of media flow.
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    // Let ~3 s of media flow. A video track opens at its lowest rung — the link is
+    // unknown, and the first frame is the largest — and climbs as the peer's reports
+    // show the link taking it, so the first second or two run well under full rate.
+    tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
 
     // Alice turns the camera off — Bob's UI hears about it both ways.
     a_toggles.camera_on.store(false, Ordering::Relaxed);
@@ -469,7 +471,7 @@ async fn video_and_screen_audio_flow_e2e_through_the_blind_relay() {
     // Camera video crossed the relay decrypted + decoded at the right size, at a
     // plausible frame rate; screen audio arrived and was not silence.
     let cam = sink.cam_frames.load(Ordering::Relaxed);
-    assert!(cam >= 15, "expected ≥15 decoded camera frames, got {cam}");
+    assert!(cam >= 20, "expected ≥20 decoded camera frames, got {cam}");
     assert_eq!(sink.cam_pixels_ok.load(Ordering::Relaxed), cam);
     let sa = sink.sa_frames.load(Ordering::Relaxed);
     assert!(sa >= 30, "expected ≥30 screen-audio frames, got {sa}");

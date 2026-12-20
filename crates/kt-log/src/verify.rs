@@ -217,14 +217,13 @@ mod tests {
     use crate::b64e;
     use crate::log::KtLog;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::rngs::OsRng;
 
     #[test]
     fn end_to_end_inclusion_with_pinned_key() {
         let mut log = KtLog::generate();
         let pinned = log.verifying_key(); // client pins this out-of-band
 
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let vk = b64e(sk.verifying_key().as_bytes());
         let entry = KtEntry::new_claim("alice".into(), "idk".into(), vk, 100, |p| {
             b64e(&sk.sign(p).to_bytes())
@@ -238,7 +237,7 @@ mod tests {
         assert!(verify_inclusion(&sth, &entry, idx as u64, &proof));
 
         // A head signed by a different key must be rejected.
-        let attacker = SigningKey::generate(&mut OsRng);
+        let attacker = SigningKey::from_bytes(&rand::random());
         assert!(!verify_sth(&attacker.verifying_key(), &sth));
     }
 
@@ -247,10 +246,9 @@ mod tests {
         use crate::consistency_to_b64;
         use crate::log::KtLog;
         use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
 
         let claim = |uhash: &str| {
-            let sk = SigningKey::generate(&mut OsRng);
+            let sk = SigningKey::from_bytes(&rand::random());
             let vk = b64e(sk.verifying_key().as_bytes());
             KtEntry::new_claim(uhash.into(), "id".into(), vk, 1, |p| {
                 b64e(&sk.sign(p).to_bytes())
@@ -314,7 +312,7 @@ mod tests {
     #[test]
     fn inclusion_against_wrong_head_fails() {
         let mut log = KtLog::generate();
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let vk = b64e(sk.verifying_key().as_bytes());
         let idx = log
             .append(KtEntry::new_claim(
@@ -328,7 +326,7 @@ mod tests {
         let (entry, proof) = log.inclusion(idx).unwrap();
 
         // Append more, take a NEW head, and try to verify the OLD proof against it.
-        let sk2 = SigningKey::generate(&mut OsRng);
+        let sk2 = SigningKey::from_bytes(&rand::random());
         let vk2 = b64e(sk2.verifying_key().as_bytes());
         log.append(KtEntry::new_claim(
             "bob".into(),

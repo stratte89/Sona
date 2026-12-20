@@ -198,7 +198,7 @@ pub(crate) async fn push_register(
         return (StatusCode::BAD_REQUEST, "unacceptable endpoint").into_response();
     }
     let msg = protocol_types::push_register_signing_message(&req.hash, &req.endpoint, &req.nonce);
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if let Err(err) = consume_and_verify(
         &mut inner,
         &req.hash,
@@ -230,7 +230,7 @@ pub(crate) async fn push_unregister(
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let msg = protocol_types::push_unregister_signing_message(&req.hash, &req.nonce);
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if let Err(err) = consume_and_verify(
         &mut inner,
         &req.hash,
@@ -308,7 +308,7 @@ pub(crate) async fn publish_call_key(
         req.binding.created_at,
         &req.nonce,
     );
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if let Err(err) = consume_and_verify(&mut inner, &req.hash, &req.nonce, &msg, &req.signature, t)
     {
         return err.into_response();
@@ -357,7 +357,7 @@ pub(crate) async fn fetch_call_key(
     if IdentityHash::from_hex(&hash).is_none() {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
-    let inner = state.inner.lock().unwrap();
+    let inner = state.lock_inner();
     match inner.call_keys.get(&hash) {
         Some(binding) => Json(binding.clone()).into_response(),
         None => (StatusCode::NOT_FOUND, "no call key published").into_response(),

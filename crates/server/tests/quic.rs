@@ -147,7 +147,7 @@ async fn quic_members_pair_datagrams_and_streams_flow() {
 
     let mut a = quic_join(addr, &hash, CALL_ID).await;
     let joined = next_line(&mut a.ctrl).await;
-    assert!(joined.contains(r#""peers":1"#) && joined.contains(r#""media":2"#));
+    assert!(joined.contains(r#""peers":1"#) && joined.contains(r#""media":3"#));
 
     let mut b = quic_join(addr, &hash, CALL_ID).await;
     assert!(next_line(&mut b.ctrl).await.contains(r#""peers":2"#));
@@ -424,4 +424,56 @@ async fn quic_join_token(
         ctrl,
         _ep: ep,
     }
+}
+
+/// Reliable groups must reach a QUIC member in the order they were sent.
+///
+/// The relay used to forward each group from its own freshly spawned task, and two tasks
+/// spawned back to back are not obliged to open their streams in that order. A client
+/// reads streams in the order they were opened, so a later group could simply arrive
+/// first — and every track seals its cells under a counter the receiver requires to
+/// rise. For video that is a frame thrown away and a keyframe requested; for the control
+/// track it was a message that arrived intact and was discarded as a replay, which is
+/// how a `TrackOff` came to "not always arrive".
+///
+/// Many small groups in a burst, on a multi-threaded runtime, is the shape that exposes
+/// it: each is one control-sized cell, the kind sent several times a second now that
+/// video is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn groups_reach_a_quic_member_in_the_order_they_were_sent() {
+    let (ws_base, quic_addr, hash) = spawn_relay().await;
+    let call_id = "0123456789abcdef0123456789abcdee";
+
+    let mut q = quic_join(quic_addr, &hash, call_id).await;
+    next_line(&mut q.ctrl).await; // joined
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{ws_base}/v1/call/{call_id}"))
+        .await
+        .unwrap();
+    next_line(&mut q.ctrl).await; // peer_joined
+
+    const GROUPS: u32 = 400;
+    for n in 0..GROUPS {
+        // First byte 15: a control cell, which the relay forwards as a reliable group.
+        let mut cell = vec![15u8; 153];
+        cell[1..5].copy_from_slice(&n.to_be_bytes());
+        ws.send(Ws::Binary(cell)).await.unwrap();
+    }
+
+    let mut last: Option<u32> = None;
+    for _ in 0..GROUPS {
+        let mut s = tokio::time::timeout(std::time::Duration::from_secs(10), q.conn.accept_uni())
+            .await
+            .expect("a group in time")
+            .unwrap();
+        let group = s.read_to_end(1 << 20).await.unwrap();
+        let cells = parse_cells(&group).unwrap();
+        assert_eq!(cells.len(), 1);
+        let n = u32::from_be_bytes(cells[0][1..5].try_into().unwrap());
+        assert!(
+            last.is_none_or(|prev| n == prev + 1),
+            "group {n} arrived after group {last:?}"
+        );
+        last = Some(n);
+    }
+    assert_eq!(last, Some(GROUPS - 1));
 }

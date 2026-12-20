@@ -42,6 +42,16 @@
 //!   deleted when it elapses regardless of chat state — E2EE deletion signals and
 //!   sealed-sender uploads mean the relay cannot tie a blob to a message, so the
 //!   schedule is the only deletion it can honestly perform.
+//! * `QUEUE_SYNC`       — `normal` = queued messages (and their acks/expiry) commit without
+//!   waiting for the disk. The queue's commits are made by a writer of their own, off the
+//!   state lock, so a slow disk delays only the senders being committed; this shortens
+//!   their wait (seconds → tens of ms on a busy disk) at the cost that an OS crash or power
+//!   cut can lose the last seconds of queued messages. Default `full` (every write waits).
+//!   `REQ_LOG`'s `commit=` times show whether a relay needs it.
+//! * `REQ_LOG`          — `1`, `true` or `on` (any case) = one timing line per HTTP request (route template, status,
+//!   time in handler, lock and database time; no ids, addresses or sizes). Off by
+//!   default; for debugging windows. See `server::reqlog`.
+//! * `CALL_LOG` / `WAKE_LOG` — `1` = call-room / push-wake decision lines. Off by default.
 //! * `REGISTRATION_CODES` — comma-separated single-use invite codes (min 8 chars each).
 //!   Non-empty = brand-new account claims need an unused code (`x-sona-invite` header);
 //!   rotations/renames/linked devices are never gated. Consumed codes persist in the DB.
@@ -344,7 +354,27 @@ async fn main() {
                     k
                 }
             };
-            let db = Db::open(&db_path, &storage_key).expect("failed to open database");
+            // QUEUE_SYNC: `normal` = message-queue writes commit without waiting for the
+            // disk (`Db::queue_write`); anything else = every write waits (the default).
+            let queue_normal = match std::env::var("QUEUE_SYNC").ok().as_deref().map(str::trim) {
+                None | Some("") | Some("full") => false,
+                Some("normal") => true,
+                Some(other) => {
+                    eprintln!(
+                        "[DB] QUEUE_SYNC={other:?} not understood (full | normal) — using full"
+                    );
+                    false
+                }
+            };
+            let db = Db::open(&db_path, &storage_key)
+                .expect("failed to open database")
+                .with_queue_sync_normal(queue_normal);
+            if queue_normal {
+                println!(
+                    "[DB] QUEUE_SYNC=normal: queued messages are committed without waiting for \
+                     the disk (an OS crash or power cut can lose the last seconds of them)"
+                );
+            }
             println!("[DB] durable storage at {db_path} (encrypted at rest)");
             AppState::persistent(config, kt, db)
         }
@@ -406,25 +436,36 @@ async fn main() {
                 tick.tick().await;
                 let t = server::state::now();
                 {
-                    let mut inner = state.inner.lock().unwrap();
+                    let mut inner = state.lock_inner();
                     inner.store.prune(t);
                     inner.challenges.sweep(t);
                     inner.rate.sweep(t);
+                    inner.msg_rate.sweep(t);
+                    inner.msg_bytes.sweep(t);
+                    inner.kt_read_rate.sweep(t);
                     inner.auth_rate.sweep(t);
                     inner.otk_drain_rate.sweep(t);
                     inner.upload_bytes.sweep(t);
                     inner.download_bytes.sweep(t);
                     inner.sync_blobs.retain(|_, (_, exp)| *exp > t);
                     if let Some(db) = &inner.db {
-                        let _ = db.prune_expired(t);
+                        // The queue's sweep goes through its writer (`db::queue`).
+                        db.sweep_queue(t, t + server::store::MAX_MESSAGE_TTL_SECS);
                         let _ = db.prune_blobs(t);
                         let _ = db.prune_sync(t);
-                        let _ = db.clamp_null_expiry(t + server::store::MAX_MESSAGE_TTL_SECS);
                     }
                 }
-                state.calls.lock().unwrap().gc(t);
+                state.lock_calls().gc(t);
             }
         });
+    }
+
+    server::reqlog::spawn_watchdog();
+    if let Some(warning) = server::reqlog::startup_warning() {
+        eprintln!("{warning}");
+    }
+    if server::reqlog::enabled() {
+        println!("[req] request timing log ON (REQ_LOG) — route templates and durations only");
     }
 
     let listener = tokio::net::TcpListener::bind(&bind)

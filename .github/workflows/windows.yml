@@ -1,0 +1,260 @@
+# Windows checks, run on real Windows machines.
+#
+# Everything Windows-specific in the desktop client (WASAPI process loopback, Media
+# Foundation, WebView2 glue) is cross-compiled on Linux for releases, and for a long time
+# was only ever *compiled* before shipping. This workflow builds the desktop crate natively
+# and runs its library tests on Windows Server 2022 (build 20348) and 2025 (build 26100),
+# including tests that play and capture real sound through a virtual output device.
+#
+# How to run it: push a commit to a branch named `ci-windows` or `ci-windows-<anything>`,
+# or start it by hand from the Actions tab ("Windows" → "Run workflow"). Nothing else
+# triggers it, so ordinary pushes cost nothing. It uses GitHub's standard hosted runners
+# only. Run it before every release: it is the only place the Windows audio code is
+# executed before it reaches users.
+#
+# What the steps prove, in order:
+#   1. the crate builds natively with MSVC (not just under the Linux cross-toolchain);
+#   2. process loopback can be activated and released over and over without corrupting
+#      the process — with the audio service as the image ships it, with it running and
+#      no output device, and with a virtual output device installed;
+#   3. with that device, the live tests in `appaudio/windows_*tests.rs`: tones played by
+#      separate processes, and what each kind of capture actually got. `SONA_REQUIRE_AUDIO=1`
+#      turns "no output device, not run" into a failure, so a broken device install
+#      cannot pass as green;
+#   4. every other library test.
+name: Windows
+
+on:
+  push:
+    branches: ["ci-windows*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # Line tables are enough for a panic's location; full debug info only makes the
+  # MSVC link of a crate this size slower.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  desktop:
+    name: desktop lib tests (${{ matrix.os }})
+    if: ${{ !contains(github.ref_name, 'soak') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: clients/desktop/src-tauri
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: What is this machine
+        working-directory: .
+        run: |
+          (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion') | Select-Object ProductName, DisplayVersion, CurrentBuild, UBR | Format-List
+          Get-Service Audiosrv, AudioEndpointBuilder | Format-Table Name, Status, StartType
+          Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | Format-Table FriendlyName, Status
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+          shared-key: windows-desktop
+          # A red run is exactly when the next one comes soon after.
+          cache-on-failure: true
+
+      # mozjpeg (the camera's MJPEG decoder) assembles its SIMD code with NASM, which the
+      # images do not ship. CMake (for Opus) and MSVC are already there.
+      - uses: ilammy/setup-nasm@v1
+
+      - name: Build the tests
+        id: build
+        run: cargo test --lib --no-run
+
+      # The tests in `appaudio/windows_tests.rs`, run three times over: the machine as it
+      # comes (on Server 2022 the audio service is stopped), with the service running but
+      # nothing to play into, and with a virtual output device. A process that dies in
+      # any of them shows up here as the exit code of the test binary.
+      - name: Process loopback — audio service as the image ships it
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          $env:SONA_DEBUG = "1"  # the app's own diagnostics: what each capture got, why it ended
+          cargo test --lib appaudio::backend:: -- --test-threads=1 --nocapture
+
+      - name: Start the audio services
+        if: ${{ !cancelled() }}
+        run: |
+          foreach ($svc in 'AudioEndpointBuilder', 'Audiosrv') {
+            Set-Service -Name $svc -StartupType Automatic
+            Start-Service -Name $svc
+          }
+          Get-Service Audiosrv, AudioEndpointBuilder | Format-Table Name, Status, StartType
+
+      - name: Process loopback — audio service running, no output device
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          $env:SONA_DEBUG = "1"  # the app's own diagnostics: what each capture got, why it ended
+          cargo test --lib appaudio::backend:: -- --test-threads=1 --nocapture
+
+      # Scream, a virtual sound card, installed the way spytify's CI does it. The archive
+      # is pinned by hash: this installs a kernel driver.
+      #
+      # Not VB-CABLE, which is what LABSN/sound-ci-helpers installs: with it the output
+      # device's own loopback — the capture the share falls back to — delivered nothing
+      # but zeros on both images, unflagged, at full volume and unmuted, while process
+      # loopback and the cable's input side both carried every tone. With Scream every
+      # test here passes, that one included.
+      - name: Install a virtual output device (Scream)
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: ./.github/scripts/windows-scream.ps1
+
+      - name: Process loopback — with an output device
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SONA_REQUIRE_AUDIO: "1"
+        timeout-minutes: 15
+        run: |
+          $env:SONA_DEBUG = "1"  # the app's own diagnostics: what each capture got, why it ended
+          cargo test --lib appaudio::backend:: -- --test-threads=1 --nocapture
+
+      # Everything else, in parallel as usual. The process loopback tests have just run
+      # alone, which they need: they play tones that would land in each other's captures.
+      - name: All other library tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cargo test --lib -- --skip appaudio::backend::
+
+      # Crash capture (src/crash/): children of the test binary that crash for real —
+      # heap corruption, a null read, abort, panics on the main thread and a worker, a
+      # clean exit, exceptions that get handled — and what the next start makes of what
+      # each left behind. Run on its own with output shown, so the records are in the log.
+      - name: Crash capture — real crashes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          cargo test --lib crash:: -- --nocapture --test-threads=1
+
+  # The share's echo canceller on the output device's loopback — the system-audio path
+  # of last resort, and Windows 10's until it is taken app by app — measured with the
+  # call's real playout: the delay first, unbounded, then whether the canceller locks
+  # and how much it removes (`media_shell/echo_windows_test.rs`). The call's audio needs
+  # a microphone, which Scream does not have: VB-CABLE's input stands in for one, and
+  # Scream is made the default output, since its loopback is the one that carries sound
+  # (VB-CABLE's does not, on these images).
+  canceller:
+    name: share canceller (${{ matrix.os }})
+    if: ${{ !contains(github.ref_name, 'soak') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: clients/desktop/src-tauri
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+          shared-key: windows-desktop
+          save-if: false
+      - uses: ilammy/setup-nasm@v1
+      - name: Build the tests
+        run: cargo test --lib --no-run
+      - name: Start the audio services
+        run: |
+          foreach ($svc in 'AudioEndpointBuilder', 'Audiosrv') {
+            Set-Service -Name $svc -StartupType Automatic
+            Start-Service -Name $svc
+          }
+      - name: A microphone (VB-CABLE's input)
+        uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a
+      - name: Allow desktop apps the microphone
+        run: |
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'
+          New-Item -Path $key -Force | Out-Null
+          Set-ItemProperty -Path $key -Name LetAppsAccessMicrophone -Type DWord -Value 1
+      - name: An output device (Scream)
+        working-directory: .
+        run: ./.github/scripts/windows-scream.ps1
+      - name: Scream the default output, VB-CABLE the default input
+        shell: powershell
+        run: |
+          Install-PackageProvider -Name NuGet -Force -Scope CurrentUser | Out-Null
+          Install-Module -Name AudioDeviceCmdlets -Force -Scope CurrentUser
+          Import-Module AudioDeviceCmdlets
+          $all = Get-AudioDevice -List
+          $out = $all | Where-Object { $_.Type -eq 'Playback' -and $_.Name -like '*Scream*' } | Select-Object -First 1
+          $mic = $all | Where-Object { $_.Type -eq 'Recording' -and $_.Name -like '*CABLE*' } | Select-Object -First 1
+          Set-AudioDevice -ID $out.ID | Out-Null
+          Set-AudioDevice -ID $mic.ID | Out-Null
+          Get-AudioDevice -List | Format-Table Index, Default, Type, Name
+      - name: The canceller, measured
+        env:
+          SONA_REQUIRE_AUDIO: "1"
+          SONA_DEBUG: "1"
+        run: |
+          cargo test --lib echo_windows_test -- --nocapture --test-threads=1
+
+  # The soak, only on a branch whose name contains `soak` (e.g. `ci-windows-soak`), and
+  # instead of the jobs above: one continuous tone through one process-loopback capture
+  # for 75 minutes on Server 2022 (build 20348, below the 24H2 fix for the bug that turns
+  # these captures crackly with time), once never re-created and once re-created at the
+  # shipped interval. It prints a line a minute and a verdict per leg; only the
+  # re-created leg can fail it (`appaudio/windows_soak_tests.rs` says against what).
+  soak:
+    name: soak, re-creation ${{ matrix.refresh }} (windows-2022)
+    if: ${{ contains(github.ref_name, 'soak') }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        refresh: [off, shipped]
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: clients/desktop/src-tauri
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+          shared-key: windows-desktop
+          save-if: false
+      - uses: ilammy/setup-nasm@v1
+      - name: Build the tests
+        run: cargo test --lib --no-run
+      - name: Start the audio services
+        run: |
+          foreach ($svc in 'AudioEndpointBuilder', 'Audiosrv') {
+            Set-Service -Name $svc -StartupType Automatic
+            Start-Service -Name $svc
+          }
+      - name: An output device (Scream)
+        working-directory: .
+        run: ./.github/scripts/windows-scream.ps1
+      # A branch whose name also contains `quick` soaks for 3 minutes: for checking the
+      # job itself, not the bug.
+      - name: Soak for 75 minutes
+        timeout-minutes: 90
+        env:
+          SONA_REQUIRE_AUDIO: "1"
+          SONA_SOAK_MINUTES: ${{ contains(github.ref_name, 'quick') && '3' || '75' }}
+        run: |
+          if ('${{ matrix.refresh }}' -eq 'off') { $env:SONA_PROCLOOP_REFRESH_SECS = '0' }
+          cargo test --lib soak_one_capture -- --nocapture --test-threads=1
